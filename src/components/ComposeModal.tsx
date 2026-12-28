@@ -1,16 +1,30 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  BarChart2,
+  CalendarClock,
   CheckCircle2,
+  FileSignature,
   FileText,
   Link2,
   Paperclip,
   Send,
   ShieldAlert,
+  Users,
+  Video,
   X,
 } from 'lucide-react';
-import { analyzeSpamScore, isValidEmail } from '../lib/trackingLogic';
-import type { EmailTemplate, TrackedDocument, TrackedEmail, UserSettings } from '../lib/types';
+import { parseRecipientList } from '../lib/analytics';
+import { analyzeSpamScore } from '../lib/trackingLogic';
+import type {
+  EmailTemplate,
+  Poll,
+  SignatureRequest,
+  TrackedDocument,
+  TrackedEmail,
+  UserSettings,
+  VideoMessage,
+} from '../lib/types';
 
 export interface ComposePrefill {
   to?: string;
@@ -28,6 +42,9 @@ interface ComposeModalProps {
   prefill: ComposePrefill | null;
   templates: EmailTemplate[];
   documents: TrackedDocument[];
+  polls?: Poll[];
+  videos?: VideoMessage[];
+  signatures?: SignatureRequest[];
   settings: UserSettings;
   trackingBaseUrl: string;
   sending: boolean;
@@ -36,6 +53,7 @@ interface ComposeModalProps {
   onSend: (payload: {
     fromEmail: string;
     to: string;
+    recipients: string[];
     recipientName: string;
     subject: string;
     body: string;
@@ -48,6 +66,26 @@ interface ComposeModalProps {
     replyThreadId?: string;
     inReplyToMessageId?: string;
   }) => Promise<void>;
+  onSchedule: (payload: {
+    fromEmail: string;
+    to: string;
+    recipients: string[];
+    recipientName: string;
+    subject: string;
+    body: string;
+    trackOpens: boolean;
+    trackLinks: boolean;
+    monitorReply: boolean;
+    includeSignature: boolean;
+    signatureText: string;
+    templateId: string | null;
+    scheduledFor: string;
+  }) => Promise<void>;
+}
+
+function toLocalDateTimeInputValue(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 export function ComposeModal({
@@ -56,12 +94,16 @@ export function ComposeModal({
   prefill,
   templates,
   documents,
+  polls = [],
+  videos = [],
+  signatures = [],
   settings,
   trackingBaseUrl,
   sending,
   error,
   onClose,
   onSend,
+  onSchedule,
 }: ComposeModalProps) {
   const defaultAlias = settings.sendAsAliases?.find((a) => a.isDefault);
   const [fromEmail, setFromEmail] = useState(defaultAlias?.email ?? userEmail);
@@ -76,6 +118,11 @@ export function ComposeModal({
   const [monitorReply, setMonitorReply] = useState(settings.monitorReplyDefault);
   const [includeSignature, setIncludeSignature] = useState(settings.includeSignature);
 
+  const [scheduleEnabled, setScheduleEnabled] = useState(false);
+  const [scheduledLocal, setScheduledLocal] = useState(() =>
+    toLocalDateTimeInputValue(new Date(Date.now() + 60 * 60_000)),
+  );
+
   const [validationError, setValidationError] = useState<string | null>(null);
   const [awaitingConfirm, setAwaitingConfirm] = useState(false);
   const confirmPanelRef = useRef<HTMLDivElement | null>(null);
@@ -86,9 +133,13 @@ export function ComposeModal({
     }
   }, [awaitingConfirm]);
 
+  const parsedRecipients = useMemo(() => parseRecipientList(to), [to]);
+  const isGroupSend = parsedRecipients.valid.length > 1;
   const spamAnalysis = useMemo(() => analyzeSpamScore(subject, body), [subject, body]);
 
   if (!open) return null;
+
+  const base = trackingBaseUrl.replace(/\/+$/, '');
 
   const applyTemplate = (id: string) => {
     const tpl = templates.find((t) => t.id === id);
@@ -101,17 +152,76 @@ export function ComposeModal({
   const insertDocumentLink = (docId: string) => {
     const doc = documents.find((d) => d.id === docId);
     if (!doc) return;
-    const base = trackingBaseUrl.replace(/\/+$/, '');
     const url = `${base}/api/t/doc/${doc.id}`;
     setBody((prev) => `${prev}${prev.endsWith('\n') || prev === '' ? '' : '\n\n'}${doc.title} : ${url}`);
+  };
+
+  const insertPollBlock = (pollId: string) => {
+    const poll = polls.find((p) => p.id === pollId);
+    if (!poll) return;
+    const lines = [
+      `Sondage : ${poll.question}`,
+      ...poll.options.map(
+        (opt) => `- ${opt.label} : ${base}/api/t/poll/${poll.id}/vote/${opt.index}`,
+      ),
+    ];
+    setBody((prev) => `${prev}${prev.endsWith('\n') || prev === '' ? '' : '\n\n'}${lines.join('\n')}`);
+  };
+
+  const insertVideoBlock = (videoId: string) => {
+    const vid = videos.find((v) => v.id === videoId);
+    if (!vid) return;
+    const url = `${base}/v/video/${vid.id}`;
+    setBody(
+      (prev) =>
+        `${prev}${prev.endsWith('\n') || prev === '' ? '' : '\n\n'}Message vidéo — ${vid.title} :\n${url}`,
+    );
+  };
+
+  const insertSignatureBlock = (sigId: string) => {
+    const sig = signatures.find((s) => s.id === sigId);
+    if (!sig) return;
+    const url = `${base}/v/sign/${sig.id}`;
+    setBody(
+      (prev) =>
+        `${prev}${prev.endsWith('\n') || prev === '' ? '' : '\n\n'}Signature électronique — ${sig.title} :\n${url}`,
+    );
+  };
+
+  const setQuickSchedule = (preset: '1h' | 'tomorrow9' | 'monday9') => {
+    const d = new Date();
+    if (preset === '1h') {
+      d.setTime(d.getTime() + 60 * 60_000);
+    } else if (preset === 'tomorrow9') {
+      d.setDate(d.getDate() + 1);
+      d.setHours(9, 0, 0, 0);
+    } else {
+      const day = d.getDay();
+      const diff = day === 0 ? 1 : 8 - day;
+      d.setDate(d.getDate() + diff);
+      d.setHours(9, 0, 0, 0);
+    }
+    setScheduledLocal(toLocalDateTimeInputValue(d));
+    setScheduleEnabled(true);
+    setAwaitingConfirm(false);
   };
 
   const handleRequestConfirm = (e: React.FormEvent) => {
     e.preventDefault();
     setValidationError(null);
 
-    if (!isValidEmail(to)) {
-      setValidationError("Veuillez saisir une adresse e-mail valide pour le destinataire.");
+    if (parsedRecipients.valid.length === 0) {
+      setValidationError('Veuillez saisir au moins une adresse e-mail valide.');
+      return;
+    }
+    if (parsedRecipients.invalid.length > 0) {
+      setValidationError(
+        `Adresse(s) invalide(s) : ${parsedRecipients.invalid.slice(0, 3).join(', ')}`,
+      );
+      return;
+    }
+    if (parsedRecipients.valid.length > 50) {
+      setValidationError('Maximum 50 destinataires par envoi groupé (utilisez Campagnes au-delà).');
       return;
     }
     if (!subject.trim()) {
@@ -122,14 +232,22 @@ export function ComposeModal({
       setValidationError('Le contenu du message ne peut pas être vide.');
       return;
     }
+    if (scheduleEnabled) {
+      const ts = Date.parse(scheduledLocal);
+      if (!Number.isFinite(ts) || ts < Date.now() + 30_000) {
+        setValidationError("La date programmée doit être au moins 1 minute dans le futur.");
+        return;
+      }
+    }
     setAwaitingConfirm(true);
   };
 
-  const handleConfirmSend = async () => {
-    await onSend({
+  const handleConfirmSubmit = async () => {
+    const common = {
       fromEmail,
-      to: to.trim(),
-      recipientName: recipientName.trim(),
+      to: parsedRecipients.valid.join(', '),
+      recipients: parsedRecipients.valid,
+      recipientName: isGroupSend ? '' : recipientName.trim(),
       subject: subject.trim(),
       body,
       trackOpens,
@@ -138,10 +256,29 @@ export function ComposeModal({
       includeSignature,
       signatureText: settings.signatureText,
       templateId,
-      replyThreadId: prefill?.replyThreadId,
-      inReplyToMessageId: prefill?.inReplyToMessageId,
+    };
+
+    if (scheduleEnabled) {
+      await onSchedule({
+        ...common,
+        scheduledFor: new Date(scheduledLocal).toISOString(),
+      });
+      return;
+    }
+
+    await onSend({
+      ...common,
+      replyThreadId: isGroupSend ? undefined : prefill?.replyThreadId,
+      inReplyToMessageId: isGroupSend ? undefined : prefill?.inReplyToMessageId,
     });
   };
+
+  const hasQuickInserts =
+    templates.length > 0 ||
+    documents.length > 0 ||
+    polls.length > 0 ||
+    videos.length > 0 ||
+    signatures.length > 0;
 
   return (
     <div
@@ -158,7 +295,7 @@ export function ComposeModal({
               {prefill?.replyThreadId ? 'Relancer dans le fil Gmail' : 'Nouvel e-mail suivi'}
             </h2>
             <p className="mt-0.5 text-xs text-slate-500">
-              Envoi réel via votre compte Gmail connecté
+              Envoi individuel, groupé avec suivi par destinataire ou programmé via Gmail
             </p>
           </div>
           <button
@@ -175,11 +312,11 @@ export function ComposeModal({
         {/* Form Body */}
         <form onSubmit={handleRequestConfirm} className="flex-1 overflow-y-auto px-6 py-5 space-y-4">
           {/* Quick Inserts */}
-          {(templates.length > 0 || documents.length > 0) && (
-            <div className="flex flex-wrap items-center gap-3 border-b border-slate-100 pb-4">
+          {hasQuickInserts && (
+            <div className="flex flex-wrap items-center gap-2.5 border-b border-slate-100 pb-4">
               {templates.length > 0 && (
-                <div className="flex items-center gap-2">
-                  <FileText className="h-4 w-4 text-slate-400" aria-hidden="true" />
+                <div className="flex items-center gap-1.5">
+                  <FileText className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
                   <label htmlFor="compose-template-select" className="sr-only">
                     Charger un modèle
                   </label>
@@ -187,12 +324,12 @@ export function ComposeModal({
                     id="compose-template-select"
                     value={templateId ?? ''}
                     onChange={(e) => applyTemplate(e.target.value)}
-                    className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 focus:border-emerald-500 focus:outline-none"
+                    className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-emerald-500 focus:outline-none"
                   >
-                    <option value="">Appliquer un modèle...</option>
+                    <option value="">Modèle...</option>
                     {templates.map((tpl) => (
                       <option key={tpl.id} value={tpl.id}>
-                        {tpl.name} ({tpl.category})
+                        {tpl.name}
                       </option>
                     ))}
                   </select>
@@ -200,8 +337,8 @@ export function ComposeModal({
               )}
 
               {documents.length > 0 && (
-                <div className="flex items-center gap-2">
-                  <Paperclip className="h-4 w-4 text-slate-400" aria-hidden="true" />
+                <div className="flex items-center gap-1.5">
+                  <Paperclip className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
                   <label htmlFor="compose-doc-select" className="sr-only">
                     Insérer un document suivi
                   </label>
@@ -214,12 +351,93 @@ export function ComposeModal({
                         e.target.value = '';
                       }
                     }}
-                    className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 focus:border-emerald-500 focus:outline-none"
+                    className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-emerald-500 focus:outline-none"
                   >
-                    <option value="">Insérer un lien document suivi...</option>
+                    <option value="">Document / PDF...</option>
                     {documents.map((doc) => (
                       <option key={doc.id} value={doc.id}>
                         {doc.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {polls.length > 0 && (
+                <div className="flex items-center gap-1.5">
+                  <BarChart2 className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                  <label htmlFor="compose-poll-select" className="sr-only">
+                    Insérer un sondage
+                  </label>
+                  <select
+                    id="compose-poll-select"
+                    defaultValue=""
+                    onChange={(e) => {
+                      if (e.target.value) {
+                        insertPollBlock(e.target.value);
+                        e.target.value = '';
+                      }
+                    }}
+                    className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-emerald-500 focus:outline-none"
+                  >
+                    <option value="">Sondage...</option>
+                    {polls.map((pl) => (
+                      <option key={pl.id} value={pl.id}>
+                        {pl.question.slice(0, 42)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {videos.length > 0 && (
+                <div className="flex items-center gap-1.5">
+                  <Video className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                  <label htmlFor="compose-video-select" className="sr-only">
+                    Insérer un message vidéo
+                  </label>
+                  <select
+                    id="compose-video-select"
+                    defaultValue=""
+                    onChange={(e) => {
+                      if (e.target.value) {
+                        insertVideoBlock(e.target.value);
+                        e.target.value = '';
+                      }
+                    }}
+                    className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-emerald-500 focus:outline-none"
+                  >
+                    <option value="">Vidéo...</option>
+                    {videos.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {signatures.length > 0 && (
+                <div className="flex items-center gap-1.5">
+                  <FileSignature className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                  <label htmlFor="compose-sign-select" className="sr-only">
+                    Insérer une demande de signature
+                  </label>
+                  <select
+                    id="compose-sign-select"
+                    defaultValue=""
+                    onChange={(e) => {
+                      if (e.target.value) {
+                        insertSignatureBlock(e.target.value);
+                        e.target.value = '';
+                      }
+                    }}
+                    className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-emerald-500 focus:outline-none"
+                  >
+                    <option value="">eSignature...</option>
+                    {signatures.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.title}
                       </option>
                     ))}
                   </select>
@@ -251,24 +469,33 @@ export function ComposeModal({
             </select>
           </div>
 
-          {/* Recipient & Name */}
+          {/* Recipient(s) & Name */}
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
-              <label htmlFor="compose-to" className="block text-xs font-semibold text-slate-700">
-                Destinataire (À)
-              </label>
+              <div className="flex items-center justify-between">
+                <label htmlFor="compose-to" className="block text-xs font-semibold text-slate-700">
+                  Destinataire(s) (À)
+                </label>
+                <span className="text-[11px] text-slate-400">Séparez par virgules pour un groupe</span>
+              </div>
               <input
                 id="compose-to"
-                type="email"
+                type="text"
                 required
                 value={to}
                 onChange={(e) => {
                   setTo(e.target.value);
                   setAwaitingConfirm(false);
                 }}
-                placeholder="prenom.nom@entreprise.fr"
+                placeholder="claire@acme.fr, marc@acme.fr"
                 className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none"
               />
+              {isGroupSend && (
+                <p className="mt-1.5 inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+                  <Users className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  Suivi individuel sur groupe : {parsedRecipients.valid.length} destinataires (pixel unique chacun)
+                </p>
+              )}
             </div>
 
             <div>
@@ -278,10 +505,11 @@ export function ComposeModal({
               <input
                 id="compose-name"
                 type="text"
-                value={recipientName}
+                disabled={isGroupSend}
+                value={isGroupSend ? '' : recipientName}
                 onChange={(e) => setRecipientName(e.target.value)}
-                placeholder="Ex. Claire Martin"
-                className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none"
+                placeholder={isGroupSend ? 'Automatique en mode groupe' : 'Ex. Claire Martin'}
+                className="mt-1.5 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none disabled:bg-slate-50 disabled:text-slate-400"
               />
             </div>
           </div>
@@ -312,12 +540,12 @@ export function ComposeModal({
                 Message
               </label>
               <span className="text-xs text-slate-500">
-                Les URLs https:// sont automatiquement suivies si le suivi des clics est actif
+                Les URLs https:// sont suivies automatiquement si le suivi clics est actif
               </span>
             </div>
             <textarea
               id="compose-body"
-              rows={7}
+              rows={6}
               required
               value={body}
               onChange={(e) => {
@@ -372,6 +600,72 @@ export function ComposeModal({
             </label>
           </div>
 
+          {/* Schedule Deferred Send */}
+          <div className="rounded-lg border border-slate-200 bg-white p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-800">
+                <input
+                  type="checkbox"
+                  checked={scheduleEnabled}
+                  onChange={(e) => {
+                    setScheduleEnabled(e.target.checked);
+                    setAwaitingConfirm(false);
+                  }}
+                  className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-600"
+                />
+                <CalendarClock className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+                <span>Programmer l&apos;envoi différé</span>
+              </label>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setQuickSchedule('1h')}
+                  className="rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                >
+                  Dans 1 h
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQuickSchedule('tomorrow9')}
+                  className="rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                >
+                  Demain 9h00
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQuickSchedule('monday9')}
+                  className="rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                >
+                  Lundi 9h00
+                </button>
+              </div>
+            </div>
+
+            {scheduleEnabled && (
+              <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex items-center gap-2">
+                  <label htmlFor="compose-schedule-at" className="text-xs text-slate-600">
+                    Date et heure :
+                  </label>
+                  <input
+                    id="compose-schedule-at"
+                    type="datetime-local"
+                    value={scheduledLocal}
+                    onChange={(e) => {
+                      setScheduledLocal(e.target.value);
+                      setAwaitingConfirm(false);
+                    }}
+                    className="rounded-lg border border-slate-200 px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Envoyé automatiquement à l&apos;heure prévue tant que votre session Gmail est active.
+                </p>
+              </div>
+            )}
+          </div>
+
           {/* Live Deliverability / Spam Checker */}
           {subject.trim().length > 0 && (
             <div className="rounded-lg border border-slate-200 bg-white px-4 py-3">
@@ -409,31 +703,62 @@ export function ComposeModal({
             </div>
           )}
 
-          {/* Mandatory Explicit Confirmation Panel before sending via Gmail */}
+          {/* Mandatory Explicit Confirmation Panel before sending or scheduling via Gmail */}
           {awaitingConfirm && (
             <div ref={confirmPanelRef} className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-4">
               <p className="text-sm font-bold text-slate-900">
-                Confirmer l&apos;envoi réel via Gmail ?
+                {scheduleEnabled
+                  ? 'Confirmer la programmation de cet e-mail ?'
+                  : isGroupSend
+                    ? `Confirmer l'envoi individuel à ${parsedRecipients.valid.length} destinataires ?`
+                    : "Confirmer l'envoi réel via Gmail ?"}
               </p>
               <p className="mt-1 text-xs text-slate-700">
                 De : <span className="font-mono font-semibold">{fromEmail}</span> → À :{' '}
-                <span className="font-mono font-semibold">{to}</span> · Objet :{' '}
-                <span className="font-semibold">{subject}</span>
+                <span className="font-mono font-semibold">
+                  {parsedRecipients.valid.slice(0, 3).join(', ')}
+                  {parsedRecipients.valid.length > 3
+                    ? ` (+${parsedRecipients.valid.length - 3} autres)`
+                    : ''}
+                </span>{' '}
+                · Objet : <span className="font-semibold">{subject}</span>
               </p>
+              {scheduleEnabled && (
+                <p className="mt-1 text-xs font-semibold text-emerald-800">
+                  Envoi programmé le :{' '}
+                  {new Date(scheduledLocal).toLocaleString('fr-FR', {
+                    day: '2-digit',
+                    month: 'short',
+                    year: 'numeric',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </p>
+              )}
               <p className="mt-1 text-xs text-slate-600">
-                Suivi actif : {trackOpens ? 'Pixel ouverture' : 'Sans pixel'} ·{' '}
+                Suivi actif : {trackOpens ? 'Pixel ouverture unique' : 'Sans pixel'} ·{' '}
                 {trackLinks ? 'Clics liens' : 'Liens directs'} ·{' '}
                 {monitorReply ? 'Surveillance réponse' : 'Sans rappel réponse'}
               </p>
               <div className="mt-3 flex items-center gap-3">
                 <button
                   type="button"
-                  onClick={handleConfirmSend}
+                  onClick={handleConfirmSubmit}
                   disabled={sending}
                   className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap shrink-0"
                 >
-                  <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                  {sending ? 'Envoi via Gmail...' : 'Confirmer et envoyer maintenant'}
+                  {scheduleEnabled ? (
+                    <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  {sending
+                    ? scheduleEnabled
+                      ? 'Programmation...'
+                      : 'Envoi via Gmail...'
+                    : scheduleEnabled
+                      ? 'Confirmer la programmation'
+                      : 'Confirmer et envoyer maintenant'}
                 </button>
                 <button
                   type="button"
@@ -468,8 +793,12 @@ export function ComposeModal({
                   disabled={sending}
                   className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-slate-800 whitespace-nowrap shrink-0"
                 >
-                  <Send className="h-4 w-4" aria-hidden="true" />
-                  Vérifier et envoyer
+                  {scheduleEnabled ? (
+                    <CalendarClock className="h-4 w-4" aria-hidden="true" />
+                  ) : (
+                    <Send className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  {scheduleEnabled ? 'Vérifier et programmer' : 'Vérifier et envoyer'}
                 </button>
               </div>
             </div>

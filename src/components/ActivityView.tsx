@@ -9,12 +9,13 @@ import {
   Reply,
   Search,
   Trash2,
+  Users,
 } from 'lucide-react';
 import { formatDateTimeFr, formatRelativeFr } from '../lib/api';
 import type { TrackedEmail, TrackingEvent } from '../lib/types';
 import { DoubleCheckIcon } from './BrandMark';
 
-type FilterMode = 'all' | 'opened' | 'unopened' | 'clicked' | 'replied';
+type FilterMode = 'all' | 'opened' | 'unopened' | 'clicked' | 'replied' | 'grouped';
 
 interface ActivityViewProps {
   emails: TrackedEmail[];
@@ -56,6 +57,17 @@ export function ActivityView({
     };
   }, [emails]);
 
+  const groupMembersMap = useMemo(() => {
+    const map = new Map<string, TrackedEmail[]>();
+    for (const e of emails) {
+      if (!e.groupId) continue;
+      const arr = map.get(e.groupId) ?? [];
+      arr.push(e);
+      map.set(e.groupId, arr);
+    }
+    return map;
+  }, [emails]);
+
   const filteredEmails = useMemo(() => {
     const q = search.trim().toLowerCase();
     return emails.filter((e) => {
@@ -63,6 +75,7 @@ export function ActivityView({
       if (filter === 'unopened' && e.openCount > 0) return false;
       if (filter === 'clicked' && e.clickCount === 0) return false;
       if (filter === 'replied' && !e.repliedAt) return false;
+      if (filter === 'grouped' && !e.groupId) return false;
       if (!q) return true;
       return (
         e.recipientEmail.toLowerCase().includes(q) ||
@@ -80,6 +93,12 @@ export function ActivityView({
       null
     );
   }, [emails, filteredEmails, selectedId]);
+
+  const selectedGroupSiblings = useMemo(() => {
+    if (!selectedEmail?.groupId) return [];
+    const list = groupMembersMap.get(selectedEmail.groupId) ?? [];
+    return list.length > 1 ? list : [];
+  }, [groupMembersMap, selectedEmail]);
 
   const selectedEvents = useMemo(() => {
     if (!selectedEmail) return [];
@@ -147,6 +166,7 @@ export function ActivityView({
               { id: 'unopened', label: 'Non ouverts' },
               { id: 'clicked', label: 'Cliqués' },
               { id: 'replied', label: 'Répondus' },
+              { id: 'grouped', label: 'Groupes' },
             ] as const
           ).map((tab) => (
             <button
@@ -246,6 +266,7 @@ export function ActivityView({
                     filteredEmails.map((email) => {
                       const isSelected = selectedEmail?.id === email.id;
                       const isOpened = email.openCount > 0;
+                      const groupList = email.groupId ? groupMembersMap.get(email.groupId) : null;
                       return (
                         <tr
                           key={email.id}
@@ -269,6 +290,9 @@ export function ActivityView({
                             <p className="truncate text-xs text-slate-600">{email.subject}</p>
                             <p className="mt-0.5 truncate text-xs text-slate-400">
                               {email.recipientEmail}
+                              {groupList && groupList.length > 1
+                                ? ` · Groupe (${groupList.length})`
+                                : ''}
                               {email.repliedAt ? ' · Répondu' : ''}
                             </p>
                           </td>
@@ -339,6 +363,48 @@ export function ActivityView({
                     <Trash2 className="h-4 w-4" />
                   </button>
                 </div>
+
+                {/* Group Individual Tracking Breakdown */}
+                {selectedGroupSiblings.length > 1 && (
+                  <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-3.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800">
+                        <Users className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+                        Suivi individuel du groupe ({selectedGroupSiblings.length})
+                      </span>
+                      <span className="font-mono text-emerald-700 tabular-nums">
+                        {selectedGroupSiblings.filter((s) => s.openCount > 0).length}/
+                        {selectedGroupSiblings.length} ouverts
+                      </span>
+                    </div>
+                    <ul className="mt-2.5 divide-y divide-slate-200/70">
+                      {selectedGroupSiblings.map((member) => {
+                        const isCurrent = member.id === selectedEmail.id;
+                        return (
+                          <li key={member.id} className="py-1.5 first:pt-0 last:pb-0">
+                            <button
+                              type="button"
+                              onClick={() => setSelectedId(member.id)}
+                              className={`flex w-full items-center justify-between gap-2 rounded px-1.5 py-1 text-left text-xs transition-colors ${
+                                isCurrent ? 'bg-white font-semibold text-slate-900 shadow-2xs' : 'text-slate-600 hover:bg-white/70'
+                              }`}
+                            >
+                              <span className="inline-flex min-w-0 items-center gap-2">
+                                <DoubleCheckIcon opened={member.openCount > 0} size={14} />
+                                <span className="truncate">{member.recipientEmail}</span>
+                              </span>
+                              <span className="font-mono text-[11px] text-slate-500 tabular-nums shrink-0">
+                                {member.openCount > 0
+                                  ? `${member.openCount} ouv.${member.clickCount > 0 ? ` · ${member.clickCount} clic` : ''}`
+                                  : 'Non ouvert'}
+                              </span>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                )}
 
                 {/* Preview & Metadata */}
                 <p className="mt-4 text-xs leading-relaxed text-slate-600">
@@ -475,13 +541,13 @@ export function ActivityView({
             <div className="rounded-xl border border-slate-200 bg-white p-5">
               <h3 className="text-sm font-bold text-slate-900">Flux en direct</h3>
               <p className="mt-0.5 text-xs text-slate-500">
-                Ouvertures, clics, vues de documents et réponses détectés en temps réel
+                Ouvertures, clics, PDF, sondages, vidéos, signatures et réponses en temps réel
               </p>
 
               {events.length === 0 ? (
                 <p className="mt-4 text-xs text-slate-500">
                   Les événements apparaîtront ici automatiquement dès qu&apos;un destinataire
-                  interagira avec vos messages.
+                  interagira avec vos messages ou outils.
                 </p>
               ) : (
                 <ul className="mt-4 max-h-64 divide-y divide-slate-100 overflow-y-auto">
@@ -493,6 +559,9 @@ export function ActivityView({
                           {ev.eventType === 'click' && `Clic · ${ev.recipientEmail}`}
                           {ev.eventType === 'doc_view' && `Document lu · ${ev.subject}`}
                           {ev.eventType === 'reply' && `Réponse · ${ev.recipientEmail}`}
+                          {ev.eventType === 'poll_vote' && `Vote sondage · ${ev.recipientEmail}`}
+                          {ev.eventType === 'video_view' && `Vidéo vue · ${ev.subject}`}
+                          {ev.eventType === 'signature_signed' && `Signé · ${ev.recipientEmail}`}
                         </p>
                         <p className="truncate text-slate-500">
                           {ev.subject} · {ev.clientLabel}

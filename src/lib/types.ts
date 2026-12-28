@@ -31,6 +31,7 @@ export interface TrackedEmail {
   gmailMessageId: string;
   gmailThreadId: string;
   campaignId: string | null;
+  groupId: string | null;
   trackOpens: boolean;
   trackLinks: boolean;
   monitorReply: boolean;
@@ -44,7 +45,43 @@ export interface TrackedEmail {
   links?: TrackedLink[];
 }
 
-export type TrackingEventType = 'open' | 'click' | 'doc_view' | 'reply';
+export type ScheduledEmailStatus =
+  | 'scheduled'
+  | 'sending'
+  | 'sent'
+  | 'awaiting_auth'
+  | 'failed'
+  | 'cancelled';
+
+export interface ScheduledEmail {
+  id: string;
+  userEmail: string;
+  senderEmail: string;
+  recipients: string[];
+  recipientName: string;
+  subject: string;
+  body: string;
+  trackOpens: boolean;
+  trackLinks: boolean;
+  monitorReply: boolean;
+  includeSignature: boolean;
+  signatureText: string;
+  templateId: string | null;
+  scheduledFor: string;
+  status: ScheduledEmailStatus;
+  errorMessage: string | null;
+  sentAt: string | null;
+  createdAt: string;
+}
+
+export type TrackingEventType =
+  | 'open'
+  | 'click'
+  | 'doc_view'
+  | 'reply'
+  | 'poll_vote'
+  | 'video_view'
+  | 'signature_signed';
 
 export interface TrackingEvent {
   id: string;
@@ -91,6 +128,12 @@ export interface Campaign {
   createdAt: string;
 }
 
+export interface DocumentPageMetric {
+  pageNumber: number;
+  totalSeconds: number;
+  viewCount: number;
+}
+
 export interface TrackedDocument {
   id: string;
   userEmail: string;
@@ -100,7 +143,63 @@ export interface TrackedDocument {
   fileSize: number;
   externalUrl: string | null;
   viewCount: number;
+  totalReadSeconds: number;
   lastViewedAt: string | null;
+  createdAt: string;
+  pageMetrics?: DocumentPageMetric[];
+}
+
+export interface PollOptionStat {
+  index: number;
+  label: string;
+  votes: number;
+  percent: number;
+}
+
+export interface Poll {
+  id: string;
+  userEmail: string;
+  question: string;
+  options: PollOptionStat[];
+  totalVotes: number;
+  createdAt: string;
+}
+
+export interface VideoMessage {
+  id: string;
+  userEmail: string;
+  title: string;
+  description: string;
+  mimeType: string;
+  fileSize: number;
+  durationSec: number;
+  ctaLabel: string;
+  ctaUrl: string;
+  viewCount: number;
+  totalWatchSec: number;
+  maxPercentWatched: number;
+  ctaClicks: number;
+  lastViewedAt: string | null;
+  createdAt: string;
+}
+
+export type SignatureStatus = 'pending' | 'signed';
+
+export interface SignatureRequest {
+  id: string;
+  userEmail: string;
+  title: string;
+  documentId: string | null;
+  documentText: string;
+  signerName: string;
+  signerEmail: string;
+  status: SignatureStatus;
+  signedName: string | null;
+  signatureDataUrl: string | null;
+  signedAt: string | null;
+  signerIpMasked: string | null;
+  signerUserAgent: string | null;
+  documentHash: string;
   createdAt: string;
 }
 
@@ -147,10 +246,14 @@ export interface BootstrapPayload {
   trackingBaseUrl: string;
   gmailStatus?: GmailConnectionStatus;
   emails: TrackedEmail[];
+  scheduledEmails: ScheduledEmail[];
   events: TrackingEvent[];
   templates: EmailTemplate[];
   campaigns: Campaign[];
   documents: TrackedDocument[];
+  polls: Poll[];
+  videos: VideoMessage[];
+  signatures: SignatureRequest[];
   contacts: CrmContact[];
   settings: UserSettings;
 }
@@ -158,7 +261,7 @@ export interface BootstrapPayload {
 export type FollowUpBucket = 'not_opened' | 'no_reply' | 'replied' | 'opened';
 
 export interface SpamAnalysisResult {
-  score: number; // 0 (excellent) to 100 (high spam risk)
+  score: number;
   level: 'safe' | 'caution' | 'risk';
   label: string;
   warnings: string[];

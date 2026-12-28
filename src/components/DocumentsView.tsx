@@ -1,5 +1,17 @@
 import { useState } from 'react';
-import { Check, Copy, Eye, FileUp, Link2, Send, Trash2 } from 'lucide-react';
+import {
+  BookOpen,
+  Check,
+  Clock,
+  Copy,
+  ExternalLink,
+  Eye,
+  FileUp,
+  Link2,
+  Send,
+  Trash2,
+} from 'lucide-react';
+import { formatDurationFr } from '../lib/analytics';
 import { formatBytes, formatRelativeFr } from '../lib/api';
 import { isSafeRedirectUrl } from '../lib/trackingLogic';
 import type { TrackedDocument } from '../lib/types';
@@ -58,7 +70,7 @@ export function DocumentsView({
 
     if (mode === 'url') {
       if (!isSafeRedirectUrl(externalUrl)) {
-        setError("Veuillez saisir une URL valide commençant par http:// ou https://.");
+        setError('Veuillez saisir une URL valide commençant par http:// ou https://.');
         return;
       }
       setSaving(true);
@@ -117,8 +129,8 @@ export function DocumentsView({
       <div className="rounded-xl border border-slate-200 bg-white p-6 lg:col-span-5">
         <h2 className="text-base font-bold text-slate-900">Créer un lien de document suivi</h2>
         <p className="mt-1 text-xs text-slate-500">
-          Partagez un PDF, un devis ou un lien externe et soyez averti en temps réel à chaque
-          ouverture.
+          Importez un PDF pour activer le lecteur interactif avec temps passé page par page, ou
+          créez un lien externe suivi.
         </p>
 
         <div className="mt-4 flex items-center gap-1 rounded-lg bg-slate-100 p-1 w-fit">
@@ -129,7 +141,7 @@ export function DocumentsView({
               mode === 'file' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
             }`}
           >
-            Importer un fichier
+            Importer un PDF / fichier
           </button>
           <button
             type="button"
@@ -161,7 +173,7 @@ export function DocumentsView({
           {mode === 'file' ? (
             <div>
               <label htmlFor="doc-file" className="block text-xs font-semibold text-slate-700">
-                Fichier (PDF, PNG, DOCX, TXT — max 4 Mo)
+                Fichier (PDF recommandé pour suivi page par page — max 4 Mo)
               </label>
               <input
                 id="doc-file"
@@ -224,29 +236,69 @@ export function DocumentsView({
 
         {documents.length === 0 ? (
           <div className="px-6 py-16 text-center text-sm text-slate-500">
-            Aucun document suivi créé. Importez un fichier ou ajoutez une URL à gauche.
+            Aucun document suivi créé. Importez un PDF ou ajoutez une URL à gauche.
           </div>
         ) : (
           <ul className="divide-y divide-slate-100">
             {documents.map((doc) => {
               const link = `${base}/api/t/doc/${doc.id}`;
+              const isPdf = Boolean(
+                !doc.externalUrl &&
+                  ((doc.mimeType && doc.mimeType.toLowerCase().includes('pdf')) ||
+                    (doc.fileName && doc.fileName.toLowerCase().endsWith('.pdf'))),
+              );
+              const pageMetrics = doc.pageMetrics ?? [];
+              const maxPageSec = Math.max(1, ...pageMetrics.map((m) => m.totalSeconds));
+
               return (
-                <li key={doc.id} className="px-5 py-4 hover:bg-slate-50/70">
+                <li key={doc.id} className="px-5 py-4 hover:bg-slate-50/50">
                   <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
                     <div className="min-w-0">
-                      <p className="text-sm font-bold text-slate-900">{doc.title}</p>
-                      <p className="mt-0.5 text-xs text-slate-500">
-                        {doc.fileName || 'Redirection suivie'} · {formatBytes(doc.fileSize)} ·{' '}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-sm font-bold text-slate-900">{doc.title}</p>
+                        {isPdf && (
+                          <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+                            <BookOpen className="h-3 w-3" aria-hidden="true" />
+                            Lecteur PDF suivi
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
+                        <span>{doc.fileName || 'Redirection suivie'}</span>
+                        <span>·</span>
+                        <span>{formatBytes(doc.fileSize)}</span>
+                        <span>·</span>
                         <span className="inline-flex items-center gap-1 font-mono font-semibold text-emerald-700 tabular-nums">
                           <Eye className="h-3 w-3" aria-hidden="true" />
                           {doc.viewCount} vue{doc.viewCount > 1 ? 's' : ''}
                         </span>
-                        {doc.lastViewedAt ? ` · Dernière vue ${formatRelativeFr(doc.lastViewedAt)}` : ''}
+                        {isPdf && (
+                          <>
+                            <span>·</span>
+                            <span className="inline-flex items-center gap-1 font-mono font-semibold text-slate-700 tabular-nums">
+                              <Clock className="h-3 w-3 text-slate-400" aria-hidden="true" />
+                              {formatDurationFr(doc.totalReadSeconds)} lu
+                            </span>
+                          </>
+                        )}
+                        {doc.lastViewedAt && <span>· Dernière vue {formatRelativeFr(doc.lastViewedAt)}</span>}
                       </p>
                       <p className="mt-1.5 truncate font-mono text-xs text-slate-400">{link}</p>
                     </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      {isPdf && (
+                        <a
+                          href={`/v/doc/${doc.id}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                          Lecteur
+                        </a>
+                      )}
+
                       <button
                         type="button"
                         onClick={() => copyLink(doc)}
@@ -279,6 +331,46 @@ export function DocumentsView({
                       </button>
                     </div>
                   </div>
+
+                  {/* Per-Page PDF Reading Time Breakdown */}
+                  {isPdf && (
+                    <div className="mt-3 rounded-lg border border-slate-200/80 bg-slate-50/70 p-3">
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                        Temps passé par page
+                      </p>
+                      {pageMetrics.length === 0 ? (
+                        <p className="mt-1 text-xs text-slate-500">
+                          Aucune lecture enregistrée pour l&apos;instant. Partagez le lien ou testez
+                          le lecteur ci-dessus.
+                        </p>
+                      ) : (
+                        <div className="mt-2 space-y-1.5">
+                          {pageMetrics.map((pm) => {
+                            const widthPct = Math.max(6, Math.round((pm.totalSeconds / maxPageSec) * 100));
+                            return (
+                              <div key={pm.pageNumber} className="flex items-center gap-3 text-xs">
+                                <span className="w-16 font-mono text-slate-600 shrink-0 tabular-nums">
+                                  Page {pm.pageNumber}
+                                </span>
+                                <div className="h-2 flex-1 overflow-hidden rounded-full bg-slate-200">
+                                  <div
+                                    className="h-full rounded-full bg-emerald-600 transition-all"
+                                    style={{ width: `${widthPct}%` }}
+                                  />
+                                </div>
+                                <span className="w-24 text-right font-mono font-semibold text-slate-800 shrink-0 tabular-nums">
+                                  {formatDurationFr(pm.totalSeconds)}
+                                </span>
+                                <span className="w-14 text-right text-[11px] text-slate-400 shrink-0 tabular-nums">
+                                  {pm.viewCount} vue{pm.viewCount > 1 ? 's' : ''}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </li>
               );
             })}

@@ -16,6 +16,13 @@ import {
   parseTrackingUserAgent,
   resolveSenderIdentity,
 } from './trackingLogic';
+import {
+  buildCsvReport,
+  computeActivityReport,
+  escapeCsvCell,
+  formatDurationFr,
+  parseRecipientList,
+} from './analytics';
 import { MailPulseStore } from '../../server/db';
 
 test('URL redirect validator blocks dangerous schemes and accepts http/https', () => {
@@ -340,38 +347,255 @@ test('parseGmailApiError classifies API disabled, missing scopes, and 400 errors
 });
 
 
-test('parseGmailApiError classifies API disabled, missing scopes, and 400 errors accurately', () => {
-  const disabled = parseGmailApiError(
-    403,
-    JSON.stringify({
-      error: {
-        message: 'Gmail API has not been used in project 322394620696 before or it is disabled.',
-        errors: [{ reason: 'accessNotConfigured' }],
-      },
-    }),
+test('parseRecipientList parses comma/semicolon/angle lists with deduplication', () => {
+  const res = parseRecipientList(
+    'Claire <claire@acme.fr>, PAUL@beta.fr; claire@acme.fr\ninvalid-addr, marc@gamma.fr',
   );
-  assert.equal(disabled.code, 'api_disabled');
-  assert.equal(disabled.httpStatus, 403);
-  assert.ok(disabled.enableUrl?.includes('gmail.googleapis.com'));
+  assert.deepEqual(res.valid, ['claire@acme.fr', 'paul@beta.fr', 'marc@gamma.fr']);
+  assert.deepEqual(res.invalid, ['invalid-addr']);
+});
 
-  const scopes = parseGmailApiError(
-    403,
-    JSON.stringify({
-      error: {
-        message: 'Request had insufficient authentication scopes.',
-        status: 'PERMISSION_DENIED',
-      },
-    }),
-  );
-  assert.equal(scopes.code, 'missing_scopes');
-  assert.equal(scopes.httpStatus, 403);
+test('computeActivityReport, escapeCsvCell, buildCsvReport, and formatDurationFr work accurately', () => {
+  const nowMs = Date.parse('2026-12-28T15:00:00Z');
+  const emails = [
+    {
+      id: 'tr_r1',
+      userEmail: 'me@gmail.com',
+      senderEmail: 'contact@pro.fr',
+      recipientEmail: 'alice@client.fr',
+      recipientName: 'Alice',
+      subject: '=SUM(A1:A2) Devis',
+      bodyPreview: 'Bonjour',
+      gmailMessageId: 'gm1',
+      gmailThreadId: 'th1',
+      campaignId: null,
+      groupId: 'grp_1',
+      trackOpens: true,
+      trackLinks: true,
+      monitorReply: true,
+      openCount: 3,
+      clickCount: 2,
+      firstOpenedAt: '2026-12-27T10:00:00Z',
+      lastOpenedAt: '2026-12-28T10:00:00Z',
+      repliedAt: '2026-12-28T11:00:00Z',
+      reminderDismissed: false,
+      sentAt: '2026-12-27T09:00:00Z',
+      links: [
+        {
+          id: 'lk1',
+          emailId: 'tr_r1',
+          targetUrl: 'https://pro.fr/offre',
+          label: 'offre',
+          clickCount: 2,
+          lastClickedAt: '2026-12-27T10:05:00Z',
+          createdAt: '2026-12-27T09:00:00Z',
+        },
+      ],
+    },
+    {
+      id: 'tr_r2',
+      userEmail: 'me@gmail.com',
+      senderEmail: 'contact@pro.fr',
+      recipientEmail: 'bob@client.fr',
+      recipientName: 'Bob',
+      subject: 'Suivi',
+      bodyPreview: 'Bonjour',
+      gmailMessageId: 'gm2',
+      gmailThreadId: 'th2',
+      campaignId: null,
+      groupId: 'grp_1',
+      trackOpens: true,
+      trackLinks: true,
+      monitorReply: true,
+      openCount: 0,
+      clickCount: 0,
+      firstOpenedAt: null,
+      lastOpenedAt: null,
+      repliedAt: null,
+      reminderDismissed: false,
+      sentAt: '2026-12-26T09:00:00Z',
+      links: [],
+    },
+  ];
+  const events = [
+    {
+      id: 'ev1',
+      userEmail: 'me@gmail.com',
+      emailId: 'tr_r1',
+      linkId: null,
+      documentId: null,
+      eventType: 'open' as const,
+      recipientEmail: 'alice@client.fr',
+      subject: '=SUM(A1:A2) Devis',
+      deviceLabel: 'Ordinateur',
+      clientLabel: 'Gmail',
+      ipMasked: '66.249.x.x',
+      targetUrl: null,
+      createdAt: '2026-12-27T10:15:00Z',
+    },
+  ];
 
-  const quotedSender = resolveSenderIdentity({
-    primaryEmail: 'user@gmail.com',
-    primaryName: 'M. Dupont, CEO',
-    aliases: [],
-  });
-  assert.equal(quotedSender.formattedFrom, '"M. Dupont, CEO" <user@gmail.com>');
+  const report = computeActivityReport({ emails, events, period: '7d', nowMs });
+  assert.equal(report.totalSent, 2);
+  assert.equal(report.uniqueOpened, 1);
+  assert.equal(report.openRate, 50);
+  assert.equal(report.replyRate, 50);
+  assert.equal(report.series.length, 7);
+  assert.equal(report.topContacts[0].email, 'alice@client.fr');
+  assert.equal(report.topLinks[0].url, 'https://pro.fr/offre');
+  assert.equal(report.topLinks[0].clicks, 2);
+
+  // Formula injection neutralization in CSV export
+  assert.equal(escapeCsvCell('=CMD|calc'), "'=CMD|calc");
+  const csv = buildCsvReport(emails);
+  assert.ok(csv.startsWith('\uFEFF'));
+  assert.ok(csv.includes("'=SUM(A1:A2) Devis"));
+  assert.equal(formatDurationFr(42), '42 s');
+  assert.equal(formatDurationFr(125), '2 min 5 s');
+});
+
+test('SQLite store persists scheduled emails, PDF page metrics, polls, videos, and eSignatures', () => {
+  const store = new MailPulseStore(':memory:');
+  try {
+    // 1. Scheduled email
+    const sched = store.createScheduledEmail({
+      id: 'sch_001',
+      userEmail: 'me@gmail.com',
+      senderEmail: 'contact@pro.fr',
+      recipients: ['a@test.fr', 'b@test.fr'],
+      recipientName: '',
+      subject: 'Envoi programmé',
+      body: 'Bonjour équipe',
+      trackOpens: true,
+      trackLinks: true,
+      monitorReply: true,
+      includeSignature: false,
+      signatureText: '',
+      templateId: null,
+      scheduledFor: '2026-12-28T09:00:00.000Z',
+    });
+    assert.equal(sched.recipients.length, 2);
+    assert.equal(store.listDueScheduledEmails('2026-12-28T10:00:00.000Z').length, 1);
+    store.updateScheduledStatus('sch_001', 'sent', { sentAt: '2026-12-28T09:00:05.000Z' });
+    assert.equal(store.getScheduledEmail('me@gmail.com', 'sch_001')?.status, 'sent');
+
+    // 2. PDF per-page metrics
+    store.createDocument({
+      id: 'doc_pdf1',
+      userEmail: 'me@gmail.com',
+      title: 'Contrat PDF',
+      fileName: 'contrat.pdf',
+      mimeType: 'application/pdf',
+      fileSize: 2048,
+      externalUrl: null,
+      contentBase64: Buffer.from('%PDF-1.4').toString('base64'),
+    });
+    store.recordDocumentPageHeartbeat({
+      docId: 'doc_pdf1',
+      pageNumber: 1,
+      secondsDelta: 35,
+      isNewPageView: true,
+    });
+    const docAfter = store.recordDocumentPageHeartbeat({
+      docId: 'doc_pdf1',
+      pageNumber: 2,
+      secondsDelta: 80,
+      isNewPageView: true,
+    });
+    assert.equal(docAfter?.totalReadSeconds, 115);
+    assert.equal(docAfter?.pageMetrics?.length, 2);
+
+    // 3. Polls
+    const poll = store.createPoll({
+      id: 'pl_001',
+      userEmail: 'me@gmail.com',
+      question: 'Créneau préféré ?',
+      options: ['Mardi matin', 'Jeudi après-midi'],
+    });
+    assert.equal(poll.options.length, 2);
+    const voteRes = store.recordPollVote({
+      pollId: 'pl_001',
+      voteId: 'pv_001',
+      eventId: 'ev_pv1',
+      optionIndex: 1,
+      voterLabel: 'claire@client.fr',
+      deviceLabel: 'Ordinateur',
+      clientLabel: 'Chrome',
+      ipMasked: '82.120.x.x',
+      userAgent: 'Mozilla/5.0',
+    });
+    assert.equal(voteRes?.poll.totalVotes, 1);
+    assert.equal(voteRes?.poll.options[1].percent, 100);
+
+    // 4. Video messages
+    const video = store.createVideoMessage({
+      id: 'vid_001',
+      userEmail: 'me@gmail.com',
+      title: 'Démo personnalisée',
+      description: 'Présentation 1 min',
+      filePath: '/tmp/vid_001.webm',
+      mimeType: 'video/webm',
+      fileSize: 50000,
+      durationSec: 60,
+      ctaLabel: 'Réserver',
+      ctaUrl: 'https://cal.example.com',
+    });
+    assert.equal(video.viewCount, 0);
+    const vidProg = store.recordVideoProgress({
+      videoId: 'vid_001',
+      eventId: 'ev_vid1',
+      isInitialPlay: true,
+      watchSecondsDelta: 45,
+      percentWatched: 75,
+      ctaClicked: true,
+      deviceLabel: 'Ordinateur',
+      clientLabel: 'Chrome',
+      ipMasked: '82.120.x.x',
+      userAgent: 'Mozilla/5.0',
+    });
+    assert.equal(vidProg?.video.viewCount, 1);
+    assert.equal(vidProg?.video.totalWatchSec, 45);
+    assert.equal(vidProg?.video.maxPercentWatched, 75);
+    assert.equal(vidProg?.video.ctaClicks, 1);
+
+    // 5. eSignature
+    const sig = store.createSignatureRequest({
+      id: 'sig_001',
+      userEmail: 'me@gmail.com',
+      title: 'Bon pour accord',
+      documentId: 'doc_pdf1',
+      documentText: 'Je valide le devis n°2026-01.',
+      signerName: 'Claire Martin',
+      signerEmail: 'claire@client.fr',
+      documentHash: 'abc123def456',
+    });
+    assert.equal(sig.status, 'pending');
+    const signed = store.completeSignatureRequest({
+      reqId: 'sig_001',
+      eventId: 'ev_sig1',
+      signedName: 'Claire Martin',
+      signatureDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      signerIpMasked: '90.12.x.x',
+      signerUserAgent: 'Mozilla/5.0',
+      deviceLabel: 'Ordinateur',
+      clientLabel: 'Chrome',
+    });
+    assert.equal(signed?.signature.status, 'signed');
+    // Cannot sign twice
+    const duplicate = store.completeSignatureRequest({
+      reqId: 'sig_001',
+      eventId: 'ev_sig2',
+      signedName: 'Autre',
+      signatureDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      signerIpMasked: '90.12.x.x',
+      signerUserAgent: 'Mozilla/5.0',
+      deviceLabel: 'Ordinateur',
+      clientLabel: 'Chrome',
+    });
+    assert.equal(duplicate, null);
+  } finally {
+    store.close();
+  }
 });
 
 

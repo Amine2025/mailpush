@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  BarChart3,
   BellRing,
   FileText,
   FolderOpen,
@@ -15,6 +16,7 @@ import {
   PenSquare,
   Settings,
   Users,
+  Wrench,
   X,
 } from 'lucide-react';
 import { ActivityView } from './components/ActivityView';
@@ -25,9 +27,12 @@ import { ConfirmDialog } from './components/ConfirmDialog';
 import { ContactsView } from './components/ContactsView';
 import { DocumentsView } from './components/DocumentsView';
 import { FollowUpsView } from './components/FollowUpsView';
+import { parsePublicRoute, PublicViewerRoutes } from './components/PublicViewerRoutes';
+import { ReportsView } from './components/ReportsView';
 import { SettingsView } from './components/SettingsView';
 import { SignedOutScreen } from './components/SignedOutScreen';
 import { TemplatesView } from './components/TemplatesView';
+import { ToolsView } from './components/ToolsView';
 import { api, AuthExpiredError, playSoftNotificationChime } from './lib/api';
 import { googleSignIn, initAuth, logout } from './lib/auth';
 import { evaluateFollowUpStatus } from './lib/trackingLogic';
@@ -37,28 +42,36 @@ import type {
   CsvRecipientRow,
   EmailTemplate,
   GmailConnectionStatus,
+  Poll,
+  ScheduledEmail,
+  SignatureRequest,
   TrackedDocument,
   TrackedEmail,
   TrackingEvent,
   UserProfile,
   UserSettings,
+  VideoMessage,
 } from './lib/types';
 
 type SectionId =
   | 'activity'
   | 'followups'
+  | 'reports'
   | 'campaigns'
   | 'templates'
   | 'documents'
+  | 'tools'
   | 'contacts'
   | 'settings';
 
 const NAV_ITEMS: Array<{ id: SectionId; label: string; icon: typeof Activity }> = [
   { id: 'activity', label: 'Activité en direct', icon: Activity },
-  { id: 'followups', label: 'Rappels de suivi', icon: BellRing },
+  { id: 'followups', label: 'Rappels & Programmés', icon: BellRing },
+  { id: 'reports', label: 'Rapports', icon: BarChart3 },
   { id: 'campaigns', label: 'Campagnes', icon: Megaphone },
   { id: 'templates', label: 'Modèles', icon: FileText },
-  { id: 'documents', label: 'Documents suivis', icon: FolderOpen },
+  { id: 'documents', label: 'Documents & PDF', icon: FolderOpen },
+  { id: 'tools', label: 'Outils interactifs', icon: Wrench },
   { id: 'contacts', label: 'Contacts CRM', icon: Users },
   { id: 'settings', label: 'Paramètres', icon: Settings },
 ];
@@ -77,6 +90,14 @@ const DEFAULT_SETTINGS: UserSettings = {
 };
 
 export default function App() {
+  const publicRoute = parsePublicRoute(window.location.pathname);
+  if (publicRoute) {
+    return <PublicViewerRoutes route={publicRoute} />;
+  }
+  return <AuthenticatedWorkspace />;
+}
+
+function AuthenticatedWorkspace() {
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [needsAuth, setNeedsAuth] = useState(true);
   const [token, setToken] = useState<string | null>(null);
@@ -90,10 +111,14 @@ export default function App() {
   const [trackingBaseUrl, setTrackingBaseUrl] = useState<string>(window.location.origin);
 
   const [emails, setEmails] = useState<TrackedEmail[]>([]);
+  const [scheduledEmails, setScheduledEmails] = useState<ScheduledEmail[]>([]);
   const [events, setEvents] = useState<TrackingEvent[]>([]);
   const [templates, setTemplates] = useState<EmailTemplate[]>([]);
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [documents, setDocuments] = useState<TrackedDocument[]>([]);
+  const [polls, setPolls] = useState<Poll[]>([]);
+  const [videos, setVideos] = useState<VideoMessage[]>([]);
+  const [signatures, setSignatures] = useState<SignatureRequest[]>([]);
   const [contacts, setContacts] = useState<CrmContact[]>([]);
   const [settings, setSettings] = useState<UserSettings>(DEFAULT_SETTINGS);
 
@@ -105,10 +130,19 @@ export default function App() {
   const [sendingEmail, setSendingEmail] = useState(false);
   const [composeError, setComposeError] = useState<string | null>(null);
   const [syncingReplies, setSyncingReplies] = useState(false);
+  const [sendingScheduledId, setSendingScheduledId] = useState<string | null>(null);
 
   const [liveBanner, setLiveBanner] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{
-    kind: 'email' | 'template' | 'document' | 'contact';
+    kind:
+      | 'email'
+      | 'scheduled'
+      | 'template'
+      | 'document'
+      | 'poll'
+      | 'video'
+      | 'signature'
+      | 'contact';
     id: string;
     label: string;
   } | null>(null);
@@ -116,6 +150,11 @@ export default function App() {
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+
+  const showBanner = useCallback((text: string, durationMs = 5500) => {
+    setLiveBanner(text);
+    setTimeout(() => setLiveBanner((cur) => (cur === text ? null : cur)), durationMs);
+  }, []);
 
   const handleAuthExpired = useCallback((message?: string) => {
     setToken(null);
@@ -134,10 +173,14 @@ export default function App() {
         setTrackingBaseUrl(data.trackingBaseUrl);
         setGmailStatus(data.gmailStatus ?? { ready: true });
         setEmails(data.emails);
+        setScheduledEmails(data.scheduledEmails ?? []);
         setEvents(data.events);
         setTemplates(data.templates);
         setCampaigns(data.campaigns);
         setDocuments(data.documents);
+        setPolls(data.polls ?? []);
+        setVideos(data.videos ?? []);
+        setSignatures(data.signatures ?? []);
         setContacts(data.contacts);
         setSettings(data.settings);
       } catch (err) {
@@ -179,7 +222,7 @@ export default function App() {
     return unsubscribe;
   }, [loadWorkspace]);
 
-  // Connect live SSE stream for real-time opens, clicks, replies, and document views
+  // Connect live SSE stream for real-time opens, clicks, PDF reads, polls, videos, eSignatures & scheduler
   useEffect(() => {
     if (!token || needsAuth) return;
     let source: EventSource | null = null;
@@ -192,8 +235,7 @@ export default function App() {
         source = new EventSource(`/api/stream?ticket=${encodeURIComponent(ticket)}`);
 
         const notifyLive = (text: string) => {
-          setLiveBanner(text);
-          setTimeout(() => setLiveBanner((cur) => (cur === text ? null : cur)), 6000);
+          showBanner(text, 6000);
           if (settingsRef.current.soundNotifications) {
             playSoftNotificationChime();
           }
@@ -216,7 +258,7 @@ export default function App() {
               event: TrackingEvent;
               email: TrackedEmail;
             };
-            setEvents((prev) => [payload.event, ...prev.slice(0, 99)]);
+            setEvents((prev) => [payload.event, ...prev.slice(0, 149)]);
             setEmails((prev) => {
               const exists = prev.some((e) => e.id === payload.email.id);
               return exists
@@ -241,7 +283,7 @@ export default function App() {
               event: TrackingEvent;
               document: TrackedDocument;
             };
-            setEvents((prev) => [payload.event, ...prev.slice(0, 99)]);
+            setEvents((prev) => [payload.event, ...prev.slice(0, 149)]);
             setDocuments((prev) =>
               prev.map((d) => (d.id === payload.document.id ? payload.document : d)),
             );
@@ -250,8 +292,98 @@ export default function App() {
             // Ignore malformed SSE frame
           }
         });
+
+        source.addEventListener('document_updated', (rawEvt) => {
+          try {
+            const payload = JSON.parse((rawEvt as MessageEvent).data) as {
+              document: TrackedDocument;
+            };
+            setDocuments((prev) =>
+              prev.map((d) => (d.id === payload.document.id ? payload.document : d)),
+            );
+          } catch {
+            // Ignore malformed SSE frame
+          }
+        });
+
+        source.addEventListener('scheduled_sent', (rawEvt) => {
+          try {
+            const payload = JSON.parse((rawEvt as MessageEvent).data) as {
+              scheduledEmail: ScheduledEmail;
+              emails: TrackedEmail[];
+            };
+            setScheduledEmails((prev) =>
+              prev.map((s) => (s.id === payload.scheduledEmail.id ? payload.scheduledEmail : s)),
+            );
+            setEmails((prev) => [...payload.emails, ...prev]);
+            notifyLive(`Envoi programmé expédié : « ${payload.scheduledEmail.subject} »`);
+          } catch {
+            // Ignore malformed SSE frame
+          }
+        });
+
+        source.addEventListener('scheduled_updated', (rawEvt) => {
+          try {
+            const payload = JSON.parse((rawEvt as MessageEvent).data) as {
+              scheduledEmail: ScheduledEmail;
+            };
+            setScheduledEmails((prev) =>
+              prev.map((s) => (s.id === payload.scheduledEmail.id ? payload.scheduledEmail : s)),
+            );
+          } catch {
+            // Ignore malformed SSE frame
+          }
+        });
+
+        source.addEventListener('poll_event', (rawEvt) => {
+          try {
+            const payload = JSON.parse((rawEvt as MessageEvent).data) as {
+              event: TrackingEvent;
+              poll: Poll;
+            };
+            setEvents((prev) => [payload.event, ...prev.slice(0, 149)]);
+            setPolls((prev) => prev.map((p) => (p.id === payload.poll.id ? payload.poll : p)));
+            notifyLive(`Nouveau vote au sondage : « ${payload.poll.question} »`);
+          } catch {
+            // Ignore malformed SSE frame
+          }
+        });
+
+        source.addEventListener('video_event', (rawEvt) => {
+          try {
+            const payload = JSON.parse((rawEvt as MessageEvent).data) as {
+              event?: TrackingEvent | null;
+              video: VideoMessage;
+            };
+            if (payload.event) {
+              setEvents((prev) => [payload.event!, ...prev.slice(0, 149)]);
+              notifyLive(`Vidéo regardée : « ${payload.video.title} »`);
+            }
+            setVideos((prev) => prev.map((v) => (v.id === payload.video.id ? payload.video : v)));
+          } catch {
+            // Ignore malformed SSE frame
+          }
+        });
+
+        source.addEventListener('signature_event', (rawEvt) => {
+          try {
+            const payload = JSON.parse((rawEvt as MessageEvent).data) as {
+              event: TrackingEvent;
+              signature: SignatureRequest;
+            };
+            setEvents((prev) => [payload.event, ...prev.slice(0, 149)]);
+            setSignatures((prev) =>
+              prev.map((s) => (s.id === payload.signature.id ? payload.signature : s)),
+            );
+            notifyLive(
+              `Document signé par ${payload.signature.signedName || payload.signature.signerEmail} : « ${payload.signature.title} »`,
+            );
+          } catch {
+            // Ignore malformed SSE frame
+          }
+        });
       } catch {
-        // SSE stream is best-effort; user can still refresh/sync normally
+        // SSE stream is best-effort
       }
     };
 
@@ -260,7 +392,7 @@ export default function App() {
       cancelled = true;
       source?.close();
     };
-  }, [token, needsAuth]);
+  }, [token, needsAuth, showBanner]);
 
   const handleLogin = async (forceConsent = false) => {
     setIsLoggingIn(true);
@@ -279,7 +411,7 @@ export default function App() {
       const msg =
         err instanceof Error && err.message.includes('popup')
           ? 'La fenêtre de connexion Google a été fermée ou bloquée. Autorisez les pop-ups puis réessayez.'
-          : 'Connexion Google annulée ou refusée. Veuillez réessayer.';
+          : 'Connexion Google annulée ou refusée. Veuillez réessayez.';
       setAuthNotice(msg);
     } finally {
       setIsLoggingIn(false);
@@ -287,14 +419,21 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    if (token) {
+      await api.logoutServer(token).catch(() => {});
+    }
     await logout();
     setToken(null);
     setUser(null);
     setEmails([]);
+    setScheduledEmails([]);
     setEvents([]);
     setTemplates([]);
     setCampaigns([]);
     setDocuments([]);
+    setPolls([]);
+    setVideos([]);
+    setSignatures([]);
     setContacts([]);
     setNeedsAuth(true);
   };
@@ -309,6 +448,7 @@ export default function App() {
   const handleSendEmail = async (payload: {
     fromEmail: string;
     to: string;
+    recipients: string[];
     recipientName: string;
     subject: string;
     body: string;
@@ -326,7 +466,8 @@ export default function App() {
     setComposeError(null);
     try {
       const res = await api.sendEmail(token, payload);
-      setEmails((prev) => [res.email, ...prev]);
+      const createdList = res.emails && res.emails.length > 0 ? res.emails : [res.email];
+      setEmails((prev) => [...createdList, ...prev]);
       setContacts(res.contacts);
       if (payload.templateId) {
         setTemplates((prev) =>
@@ -337,8 +478,11 @@ export default function App() {
       }
       setComposeOpen(false);
       setSection('activity');
-      setLiveBanner(`E-mail suivi envoyé via Gmail à ${res.email.recipientEmail}`);
-      setTimeout(() => setLiveBanner(null), 5000);
+      showBanner(
+        createdList.length > 1
+          ? `E-mail groupé envoyé individuellement à ${createdList.length} destinataires via Gmail.`
+          : `E-mail suivi envoyé via Gmail à ${res.email.recipientEmail}`,
+      );
     } catch (err) {
       if (err instanceof AuthExpiredError) {
         setComposeOpen(false);
@@ -348,6 +492,66 @@ export default function App() {
       }
     } finally {
       setSendingEmail(false);
+    }
+  };
+
+  const handleScheduleEmail = async (payload: {
+    fromEmail: string;
+    to: string;
+    recipients: string[];
+    recipientName: string;
+    subject: string;
+    body: string;
+    trackOpens: boolean;
+    trackLinks: boolean;
+    monitorReply: boolean;
+    includeSignature: boolean;
+    signatureText: string;
+    templateId: string | null;
+    scheduledFor: string;
+  }) => {
+    if (!token) return;
+    setSendingEmail(true);
+    setComposeError(null);
+    try {
+      const res = await api.scheduleEmail(token, payload);
+      setScheduledEmails((prev) => [res.scheduledEmail, ...prev]);
+      setComposeOpen(false);
+      setSection('followups');
+      showBanner(
+        `Envoi programmé pour ${res.scheduledEmail.recipients.length} destinataire(s).`,
+      );
+    } catch (err) {
+      if (err instanceof AuthExpiredError) {
+        setComposeOpen(false);
+        handleAuthExpired(err.message);
+      } else {
+        setComposeError(err instanceof Error ? err.message : 'Erreur lors de la programmation.');
+      }
+    } finally {
+      setSendingEmail(false);
+    }
+  };
+
+  const handleSendScheduledNow = async (job: ScheduledEmail) => {
+    if (!token) return;
+    setSendingScheduledId(job.id);
+    try {
+      const res = await api.sendScheduledNow(token, job.id);
+      setScheduledEmails((prev) =>
+        prev.map((s) => (s.id === res.scheduledEmail.id ? res.scheduledEmail : s)),
+      );
+      setEmails((prev) => [...res.emails, ...prev]);
+      setContacts(res.contacts);
+      showBanner(`Envoi programmé « ${job.subject} » expédié maintenant via Gmail.`);
+    } catch (err) {
+      if (err instanceof AuthExpiredError) {
+        handleAuthExpired(err.message);
+      } else {
+        showBanner(err instanceof Error ? err.message : "Erreur lors de l'envoi immédiat.");
+      }
+    } finally {
+      setSendingScheduledId(null);
     }
   };
 
@@ -362,8 +566,7 @@ export default function App() {
         res.newlyRepliedCount > 0
           ? `${res.newlyRepliedCount} nouvelle(s) réponse(s) détectée(s) dans Gmail.`
           : `${res.checkedCount} fil(s) Gmail vérifié(s) — aucune nouvelle réponse.`;
-      setLiveBanner(summary);
-      setTimeout(() => setLiveBanner(null), 4500);
+      showBanner(summary, 4500);
     } catch (err) {
       if (err instanceof AuthExpiredError) {
         handleAuthExpired(err.message);
@@ -440,6 +643,38 @@ export default function App() {
     setDocuments((prev) => [res.document, ...prev]);
   };
 
+  const handleCreatePoll = async (payload: { question: string; options: string[] }) => {
+    if (!token) return;
+    const res = await api.createPoll(token, payload);
+    setPolls((prev) => [res.poll, ...prev]);
+  };
+
+  const handleCreateVideo = async (payload: {
+    title: string;
+    description?: string;
+    mimeType: string;
+    durationSec?: number;
+    ctaLabel?: string;
+    ctaUrl?: string;
+    contentBase64: string;
+  }) => {
+    if (!token) return;
+    const res = await api.createVideo(token, payload);
+    setVideos((prev) => [res.video, ...prev]);
+  };
+
+  const handleCreateSignature = async (payload: {
+    title: string;
+    documentId?: string | null;
+    documentText?: string;
+    signerName: string;
+    signerEmail: string;
+  }) => {
+    if (!token) return;
+    const res = await api.createSignatureRequest(token, payload);
+    setSignatures((prev) => [res.signature, ...prev]);
+  };
+
   const handleSaveContact = async (payload: {
     email: string;
     fullName: string;
@@ -470,12 +705,24 @@ export default function App() {
       if (deleteTarget.kind === 'email') {
         await api.deleteEmail(token, deleteTarget.id);
         setEmails((prev) => prev.filter((e) => e.id !== deleteTarget.id));
+      } else if (deleteTarget.kind === 'scheduled') {
+        await api.deleteScheduledEmail(token, deleteTarget.id);
+        setScheduledEmails((prev) => prev.filter((s) => s.id !== deleteTarget.id));
       } else if (deleteTarget.kind === 'template') {
         await api.deleteTemplate(token, deleteTarget.id);
         setTemplates((prev) => prev.filter((t) => t.id !== deleteTarget.id));
       } else if (deleteTarget.kind === 'document') {
         await api.deleteDocument(token, deleteTarget.id);
         setDocuments((prev) => prev.filter((d) => d.id !== deleteTarget.id));
+      } else if (deleteTarget.kind === 'poll') {
+        await api.deletePoll(token, deleteTarget.id);
+        setPolls((prev) => prev.filter((p) => p.id !== deleteTarget.id));
+      } else if (deleteTarget.kind === 'video') {
+        await api.deleteVideo(token, deleteTarget.id);
+        setVideos((prev) => prev.filter((v) => v.id !== deleteTarget.id));
+      } else if (deleteTarget.kind === 'signature') {
+        await api.deleteSignatureRequest(token, deleteTarget.id);
+        setSignatures((prev) => prev.filter((s) => s.id !== deleteTarget.id));
       } else if (deleteTarget.kind === 'contact') {
         await api.deleteContact(token, deleteTarget.id);
         setContacts((prev) => prev.filter((c) => c.id !== deleteTarget.id));
@@ -493,8 +740,10 @@ export default function App() {
 
   const overdueFollowUpsCount = useMemo(() => {
     const now = Date.now();
-    return emails.filter((e) => evaluateFollowUpStatus(e, settings, now).needsFollowUp).length;
-  }, [emails, settings]);
+    const overdue = emails.filter((e) => evaluateFollowUpStatus(e, settings, now).needsFollowUp).length;
+    const awaiting = scheduledEmails.filter((s) => s.status === 'awaiting_auth').length;
+    return overdue + awaiting;
+  }, [emails, scheduledEmails, settings]);
 
   if (isCheckingAuth) {
     return (
@@ -518,6 +767,7 @@ export default function App() {
   }
 
   const activeNavLabel = NAV_ITEMS.find((n) => n.id === section)?.label ?? 'Activité';
+  const base = trackingBaseUrl.replace(/\/+$/, '');
 
   return (
     <div className="flex min-h-screen bg-slate-50 text-slate-900">
@@ -734,43 +984,6 @@ export default function App() {
               </div>
             )}
 
-            {gmailStatus && !gmailStatus.ready && (
-              <div
-                role="alert"
-                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-900"
-              >
-                <span>{gmailStatus.message}</span>
-                <div className="flex items-center gap-2 shrink-0">
-                  {gmailStatus.enableUrl ? (
-                    <a
-                      href={gmailStatus.enableUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
-                    >
-                      Activer l&apos;API Gmail
-                    </a>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => void handleLogin(true)}
-                      disabled={isLoggingIn}
-                      className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
-                    >
-                      Réautoriser Gmail
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => void loadWorkspace(token)}
-                    className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100/60 whitespace-nowrap"
-                  >
-                    Revérifier
-                  </button>
-                </div>
-              </div>
-            )}
-
             {workspaceError && (
               <div
                 role="alert"
@@ -823,12 +1036,26 @@ export default function App() {
                 {section === 'followups' && (
                   <FollowUpsView
                     emails={emails}
+                    scheduledEmails={scheduledEmails}
                     settings={settings}
                     syncingReplies={syncingReplies}
+                    sendingScheduledId={sendingScheduledId}
                     onSyncReplies={() => void handleSyncReplies()}
                     onFollowUp={(email) => openComposer(buildReplyPrefill(email))}
                     onDismissReminder={(id) => void handleDismissReminder(id)}
+                    onSendScheduledNow={(job) => void handleSendScheduledNow(job)}
+                    onDeleteScheduled={(job) =>
+                      setDeleteTarget({
+                        kind: 'scheduled',
+                        id: job.id,
+                        label: `Supprimer l'envoi programmé « ${job.subject} » ?`,
+                      })
+                    }
                   />
+                )}
+
+                {section === 'reports' && (
+                  <ReportsView emails={emails} events={events} contacts={contacts} />
                 )}
 
                 {section === 'campaigns' && (
@@ -875,12 +1102,76 @@ export default function App() {
                       })
                     }
                     onShareByEmail={(doc) => {
-                      const base = trackingBaseUrl.replace(/\/+$/, '');
                       openComposer({
                         subject: doc.title,
                         body: `Bonjour,\n\nVous pouvez consulter le document « ${doc.title} » via ce lien :\n${base}/api/t/doc/${doc.id}\n\nBien cordialement,`,
                       });
                     }}
+                  />
+                )}
+
+                {section === 'tools' && (
+                  <ToolsView
+                    polls={polls}
+                    videos={videos}
+                    signatures={signatures}
+                    documents={documents}
+                    trackingBaseUrl={trackingBaseUrl}
+                    onCreatePoll={handleCreatePoll}
+                    onDeletePoll={(poll) =>
+                      setDeleteTarget({
+                        kind: 'poll',
+                        id: poll.id,
+                        label: `Supprimer le sondage « ${poll.question} » ?`,
+                      })
+                    }
+                    onInsertPollInEmail={(poll) => {
+                      const lines = [
+                        'Bonjour,',
+                        '',
+                        `Pourriez-vous répondre en un clic à cette question : ${poll.question}`,
+                        '',
+                        ...poll.options.map(
+                          (opt) => `- ${opt.label} : ${base}/api/t/poll/${poll.id}/vote/${opt.index}`,
+                        ),
+                        '',
+                        'Merci beaucoup !',
+                      ];
+                      openComposer({
+                        subject: poll.question,
+                        body: lines.join('\n'),
+                      });
+                    }}
+                    onCreateVideo={handleCreateVideo}
+                    onDeleteVideo={(video) =>
+                      setDeleteTarget({
+                        kind: 'video',
+                        id: video.id,
+                        label: `Supprimer le message vidéo « ${video.title} » ?`,
+                      })
+                    }
+                    onShareVideoByEmail={(video) =>
+                      openComposer({
+                        subject: `Message vidéo : ${video.title}`,
+                        body: `Bonjour,\n\nJe vous ai préparé une courte vidéo (« ${video.title} ») :\n${base}/v/video/${video.id}\n\nBien cordialement,`,
+                      })
+                    }
+                    onCreateSignature={handleCreateSignature}
+                    onDeleteSignature={(sig) =>
+                      setDeleteTarget({
+                        kind: 'signature',
+                        id: sig.id,
+                        label: `Supprimer la demande de signature « ${sig.title} » ?`,
+                      })
+                    }
+                    onSendSignatureByEmail={(sig) =>
+                      openComposer({
+                        to: sig.signerEmail,
+                        recipientName: sig.signerName,
+                        subject: `Signature demandée : ${sig.title}`,
+                        body: `Bonjour${sig.signerName ? ` ${sig.signerName}` : ''},\n\nVous pouvez consulter et signer électroniquement « ${sig.title} » via ce lien sécurisé :\n${base}/v/sign/${sig.id}\n\nBien cordialement,`,
+                      })
+                    }
                   />
                 )}
 
@@ -926,12 +1217,16 @@ export default function App() {
         prefill={composePrefill}
         templates={templates}
         documents={documents}
+        polls={polls}
+        videos={videos}
+        signatures={signatures}
         settings={settings}
         trackingBaseUrl={trackingBaseUrl}
         sending={sendingEmail}
         error={composeError}
         onClose={() => setComposeOpen(false)}
         onSend={handleSendEmail}
+        onSchedule={handleScheduleEmail}
       />
 
       {/* Explicit Delete Confirmation Dialog */}

@@ -4,10 +4,14 @@ import type {
   CrmContact,
   CsvRecipientRow,
   EmailTemplate,
+  Poll,
+  ScheduledEmail,
+  SignatureRequest,
   TrackedDocument,
   TrackedEmail,
   TrackingEvent,
   UserSettings,
+  VideoMessage,
 } from './types';
 
 export class AuthExpiredError extends Error {
@@ -45,11 +49,16 @@ export const api = {
     return apiFetch<BootstrapPayload>('/api/bootstrap', token);
   },
 
+  logoutServer(token: string): Promise<{ ok: boolean }> {
+    return apiFetch('/api/logout', token, { method: 'POST' });
+  },
+
   sendEmail(
     token: string,
     payload: {
       fromEmail?: string;
       to: string;
+      recipients?: string[];
       recipientName?: string;
       subject: string;
       body: string;
@@ -62,10 +71,49 @@ export const api = {
       replyThreadId?: string;
       inReplyToMessageId?: string;
     },
-  ): Promise<{ email: TrackedEmail; contacts: CrmContact[] }> {
+  ): Promise<{ email: TrackedEmail; emails: TrackedEmail[]; contacts: CrmContact[] }> {
     return apiFetch('/api/emails/send', token, {
       method: 'POST',
       body: JSON.stringify(payload),
+    });
+  },
+
+  scheduleEmail(
+    token: string,
+    payload: {
+      fromEmail?: string;
+      to: string;
+      recipients?: string[];
+      recipientName?: string;
+      subject: string;
+      body: string;
+      trackOpens: boolean;
+      trackLinks: boolean;
+      monitorReply: boolean;
+      includeSignature: boolean;
+      signatureText: string;
+      templateId?: string | null;
+      scheduledFor: string;
+    },
+  ): Promise<{ scheduledEmail: ScheduledEmail }> {
+    return apiFetch('/api/scheduled-emails', token, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  sendScheduledNow(
+    token: string,
+    id: string,
+  ): Promise<{ scheduledEmail: ScheduledEmail; emails: TrackedEmail[]; contacts: CrmContact[] }> {
+    return apiFetch(`/api/scheduled-emails/${encodeURIComponent(id)}/send-now`, token, {
+      method: 'POST',
+    });
+  },
+
+  deleteScheduledEmail(token: string, id: string): Promise<{ ok: boolean }> {
+    return apiFetch(`/api/scheduled-emails/${encodeURIComponent(id)}`, token, {
+      method: 'DELETE',
     });
   },
 
@@ -164,6 +212,68 @@ export const api = {
     });
   },
 
+  createPoll(
+    token: string,
+    payload: { question: string; options: string[] },
+  ): Promise<{ poll: Poll }> {
+    return apiFetch('/api/polls', token, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deletePoll(token: string, id: string): Promise<{ ok: boolean }> {
+    return apiFetch(`/api/polls/${encodeURIComponent(id)}`, token, {
+      method: 'DELETE',
+    });
+  },
+
+  createVideo(
+    token: string,
+    payload: {
+      title: string;
+      description?: string;
+      mimeType: string;
+      durationSec?: number;
+      ctaLabel?: string;
+      ctaUrl?: string;
+      contentBase64: string;
+    },
+  ): Promise<{ video: VideoMessage }> {
+    return apiFetch('/api/videos', token, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteVideo(token: string, id: string): Promise<{ ok: boolean }> {
+    return apiFetch(`/api/videos/${encodeURIComponent(id)}`, token, {
+      method: 'DELETE',
+    });
+  },
+
+  createSignatureRequest(
+    token: string,
+    payload: {
+      title: string;
+      documentId?: string | null;
+      documentText?: string;
+      signerName: string;
+      signerEmail: string;
+    },
+  ): Promise<{ signature: SignatureRequest }> {
+    return apiFetch('/api/signatures', token, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteSignatureRequest(token: string, id: string): Promise<{ ok: boolean }> {
+    return apiFetch(`/api/signatures/${encodeURIComponent(id)}`, token, {
+      method: 'DELETE',
+    });
+  },
+
   saveContact(
     token: string,
     payload: {
@@ -204,6 +314,18 @@ export const api = {
 export function formatRelativeFr(isoDate: string | null): string {
   if (!isoDate) return '—';
   const diffSec = Math.floor((Date.now() - new Date(isoDate).getTime()) / 1000);
+  if (diffSec < 0) {
+    const aheadMin = Math.ceil(Math.abs(diffSec) / 60);
+    if (aheadMin < 60) return `Dans ${aheadMin} min`;
+    const aheadHr = Math.ceil(aheadMin / 60);
+    if (aheadHr < 24) return `Dans ${aheadHr} h`;
+    return new Date(isoDate).toLocaleDateString('fr-FR', {
+      day: '2-digit',
+      month: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }
   if (diffSec < 45) return "À l'instant";
   const diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) return `Il y a ${diffMin} min`;
@@ -238,7 +360,9 @@ export function formatBytes(bytes: number): string {
 
 export function playSoftNotificationChime(): void {
   try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
     const osc = ctx.createOscillator();

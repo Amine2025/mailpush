@@ -4,14 +4,22 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   Campaign,
   CrmContact,
+  DocumentPageMetric,
   EmailTemplate,
+  Poll,
+  PollOptionStat,
+  ScheduledEmail,
+  ScheduledEmailStatus,
   SendAsAlias,
+  SignatureRequest,
+  SignatureStatus,
   TrackedDocument,
   TrackedEmail,
   TrackedLink,
   TrackingEvent,
   TrackingEventType,
   UserSettings,
+  VideoMessage,
 } from '../src/lib/types.ts';
 
 const DEFAULT_SETTINGS: UserSettings = {
@@ -29,6 +37,10 @@ const DEFAULT_SETTINGS: UserSettings = {
 
 export interface StoredDocumentFull extends TrackedDocument {
   contentBase64: string | null;
+}
+
+export interface StoredVideoFull extends VideoMessage {
+  filePath: string;
 }
 
 export class MailPulseStore {
@@ -61,6 +73,7 @@ export class MailPulseStore {
         gmail_message_id TEXT NOT NULL DEFAULT '',
         gmail_thread_id TEXT NOT NULL DEFAULT '',
         campaign_id TEXT,
+        group_id TEXT,
         track_opens INTEGER NOT NULL DEFAULT 1,
         track_links INTEGER NOT NULL DEFAULT 1,
         monitor_reply INTEGER NOT NULL DEFAULT 1,
@@ -75,6 +88,30 @@ export class MailPulseStore {
 
       CREATE INDEX IF NOT EXISTS idx_emails_user_sent ON tracked_emails(user_email, sent_at DESC);
       CREATE INDEX IF NOT EXISTS idx_emails_campaign ON tracked_emails(campaign_id);
+
+      CREATE TABLE IF NOT EXISTS scheduled_emails (
+        id TEXT PRIMARY KEY,
+        user_email TEXT NOT NULL,
+        sender_email TEXT NOT NULL DEFAULT '',
+        recipients_json TEXT NOT NULL,
+        recipient_name TEXT NOT NULL DEFAULT '',
+        subject TEXT NOT NULL,
+        body TEXT NOT NULL,
+        track_opens INTEGER NOT NULL DEFAULT 1,
+        track_links INTEGER NOT NULL DEFAULT 1,
+        monitor_reply INTEGER NOT NULL DEFAULT 1,
+        include_signature INTEGER NOT NULL DEFAULT 0,
+        signature_text TEXT NOT NULL DEFAULT '',
+        template_id TEXT,
+        scheduled_for TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'scheduled',
+        error_message TEXT,
+        sent_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sched_user_time ON scheduled_emails(user_email, scheduled_for ASC);
+      CREATE INDEX IF NOT EXISTS idx_sched_status_time ON scheduled_emails(status, scheduled_for ASC);
 
       CREATE TABLE IF NOT EXISTS tracked_links (
         id TEXT PRIMARY KEY,
@@ -156,6 +193,79 @@ export class MailPulseStore {
 
       CREATE INDEX IF NOT EXISTS idx_documents_user ON tracked_documents(user_email, created_at DESC);
 
+      CREATE TABLE IF NOT EXISTS document_page_metrics (
+        document_id TEXT NOT NULL,
+        page_number INTEGER NOT NULL,
+        total_seconds INTEGER NOT NULL DEFAULT 0,
+        view_count INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (document_id, page_number),
+        FOREIGN KEY (document_id) REFERENCES tracked_documents(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS polls (
+        id TEXT PRIMARY KEY,
+        user_email TEXT NOT NULL,
+        question TEXT NOT NULL,
+        options_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_polls_user ON polls(user_email, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS poll_votes (
+        id TEXT PRIMARY KEY,
+        poll_id TEXT NOT NULL,
+        option_index INTEGER NOT NULL,
+        voter_label TEXT NOT NULL DEFAULT '',
+        ip_masked TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (poll_id) REFERENCES polls(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_poll_votes_poll ON poll_votes(poll_id);
+
+      CREATE TABLE IF NOT EXISTS video_messages (
+        id TEXT PRIMARY KEY,
+        user_email TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        file_path TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        file_size INTEGER NOT NULL DEFAULT 0,
+        duration_sec INTEGER NOT NULL DEFAULT 0,
+        cta_label TEXT NOT NULL DEFAULT '',
+        cta_url TEXT NOT NULL DEFAULT '',
+        view_count INTEGER NOT NULL DEFAULT 0,
+        total_watch_sec INTEGER NOT NULL DEFAULT 0,
+        max_percent_watched INTEGER NOT NULL DEFAULT 0,
+        cta_clicks INTEGER NOT NULL DEFAULT 0,
+        last_viewed_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_videos_user ON video_messages(user_email, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS signature_requests (
+        id TEXT PRIMARY KEY,
+        user_email TEXT NOT NULL,
+        title TEXT NOT NULL,
+        document_id TEXT,
+        document_text TEXT NOT NULL DEFAULT '',
+        signer_name TEXT NOT NULL,
+        signer_email TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        signed_name TEXT,
+        signature_data_url TEXT,
+        signed_at TEXT,
+        signer_ip_masked TEXT,
+        signer_user_agent TEXT,
+        document_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sig_user ON signature_requests(user_email, created_at DESC);
+
       CREATE TABLE IF NOT EXISTS crm_contacts (
         id TEXT PRIMARY KEY,
         user_email TEXT NOT NULL,
@@ -189,7 +299,9 @@ export class MailPulseStore {
 
     // Safe idempotent column migrations for existing databases
     this.ensureColumn('tracked_emails', 'sender_email', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('tracked_emails', 'group_id', 'TEXT');
     this.ensureColumn('user_settings', 'send_as_aliases_json', "TEXT NOT NULL DEFAULT '[]'");
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_emails_group ON tracked_emails(group_id);');
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -313,6 +425,7 @@ export class MailPulseStore {
     gmailMessageId: string;
     gmailThreadId: string;
     campaignId?: string | null;
+    groupId?: string | null;
     trackOpens: boolean;
     trackLinks: boolean;
     monitorReply: boolean;
@@ -325,9 +438,9 @@ export class MailPulseStore {
       .prepare(
         `INSERT INTO tracked_emails (
           id, user_email, sender_email, recipient_email, recipient_name, subject, body_preview,
-          gmail_message_id, gmail_thread_id, campaign_id,
+          gmail_message_id, gmail_thread_id, campaign_id, group_id,
           track_opens, track_links, monitor_reply, sent_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.id,
@@ -340,6 +453,7 @@ export class MailPulseStore {
         input.gmailMessageId,
         input.gmailThreadId,
         input.campaignId ?? null,
+        input.groupId ?? null,
         input.trackOpens ? 1 : 0,
         input.trackLinks ? 1 : 0,
         input.monitorReply ? 1 : 0,
@@ -361,9 +475,7 @@ export class MailPulseStore {
       );
     }
 
-    // Automatically upsert contact into CRM
     this.upsertContactFromSend(input.userEmail, input.recipientEmail.toLowerCase(), input.recipientName);
-
     return this.getTrackedEmailById(input.userEmail, input.id)!;
   }
 
@@ -377,7 +489,7 @@ export class MailPulseStore {
     return this.mapEmailRow(row, links);
   }
 
-  listTrackedEmails(userEmail: string, limit = 200): TrackedEmail[] {
+  listTrackedEmails(userEmail: string, limit = 300): TrackedEmail[] {
     const rows = this.db
       .prepare('SELECT * FROM tracked_emails WHERE user_email = ? ORDER BY sent_at DESC LIMIT ?')
       .all(userEmail, limit) as Record<string, unknown>[];
@@ -422,6 +534,105 @@ export class MailPulseStore {
     return Number(res.changes) > 0;
   }
 
+  // ---- SCHEDULED EMAILS ----
+  createScheduledEmail(input: {
+    id: string;
+    userEmail: string;
+    senderEmail: string;
+    recipients: string[];
+    recipientName: string;
+    subject: string;
+    body: string;
+    trackOpens: boolean;
+    trackLinks: boolean;
+    monitorReply: boolean;
+    includeSignature: boolean;
+    signatureText: string;
+    templateId: string | null;
+    scheduledFor: string;
+  }): ScheduledEmail {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO scheduled_emails (
+          id, user_email, sender_email, recipients_json, recipient_name, subject, body,
+          track_opens, track_links, monitor_reply, include_signature, signature_text,
+          template_id, scheduled_for, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?)`,
+      )
+      .run(
+        input.id,
+        input.userEmail,
+        input.senderEmail.toLowerCase(),
+        JSON.stringify(input.recipients),
+        input.recipientName,
+        input.subject,
+        input.body,
+        input.trackOpens ? 1 : 0,
+        input.trackLinks ? 1 : 0,
+        input.monitorReply ? 1 : 0,
+        input.includeSignature ? 1 : 0,
+        input.signatureText,
+        input.templateId,
+        input.scheduledFor,
+        now,
+      );
+    return this.getScheduledEmail(input.userEmail, input.id)!;
+  }
+
+  getScheduledEmail(userEmail: string, id: string): ScheduledEmail | null {
+    const row = this.db
+      .prepare('SELECT * FROM scheduled_emails WHERE id = ? AND user_email = ?')
+      .get(id, userEmail) as Record<string, unknown> | undefined;
+    return row ? this.mapScheduledRow(row) : null;
+  }
+
+  listScheduledEmails(userEmail: string): ScheduledEmail[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM scheduled_emails
+         WHERE user_email = ?
+         ORDER BY CASE WHEN status IN ('scheduled','awaiting_auth','sending') THEN 0 ELSE 1 END, scheduled_for ASC
+         LIMIT 100`,
+      )
+      .all(userEmail) as Record<string, unknown>[];
+    return rows.map((r) => this.mapScheduledRow(r));
+  }
+
+  listDueScheduledEmails(nowIso: string): ScheduledEmail[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM scheduled_emails
+         WHERE status = 'scheduled' AND scheduled_for <= ?
+         ORDER BY scheduled_for ASC
+         LIMIT 20`,
+      )
+      .all(nowIso) as Record<string, unknown>[];
+    return rows.map((r) => this.mapScheduledRow(r));
+  }
+
+  updateScheduledStatus(
+    id: string,
+    status: ScheduledEmailStatus,
+    options?: { errorMessage?: string | null; sentAt?: string | null },
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE scheduled_emails
+         SET status = ?, error_message = ?, sent_at = COALESCE(?, sent_at)
+         WHERE id = ?`,
+      )
+      .run(status, options?.errorMessage ?? null, options?.sentAt ?? null, id);
+  }
+
+  deleteScheduledEmail(userEmail: string, id: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM scheduled_emails WHERE id = ? AND user_email = ?')
+      .run(id, userEmail);
+    return Number(res.changes) > 0;
+  }
+
+  // ---- TRACKING EVENTS (OPENS, CLICKS, REPLIES) ----
   recordOpenEvent(params: {
     trackId: string;
     eventId: string;
@@ -557,14 +768,14 @@ export class MailPulseStore {
   }
 
   // ---- EVENTS ----
-  listEvents(userEmail: string, limit = 100): TrackingEvent[] {
+  listEvents(userEmail: string, limit = 150): TrackingEvent[] {
     const rows = this.db
       .prepare('SELECT * FROM tracking_events WHERE user_email = ? ORDER BY created_at DESC LIMIT ?')
       .all(userEmail, limit) as Record<string, unknown>[];
     return rows.map((r) => this.mapEventRow(r));
   }
 
-  private insertEvent(input: {
+  insertEvent(input: {
     id: string;
     userEmail: string;
     emailId: string | null;
@@ -767,7 +978,7 @@ export class MailPulseStore {
     }));
   }
 
-  // ---- DOCUMENTS ----
+  // ---- DOCUMENTS & PER-PAGE PDF METRICS ----
   createDocument(input: {
     id: string;
     userEmail: string;
@@ -807,9 +1018,86 @@ export class MailPulseStore {
       fileSize: input.fileSize,
       externalUrl: input.externalUrl,
       viewCount: 0,
+      totalReadSeconds: 0,
       lastViewedAt: null,
       createdAt: now,
+      pageMetrics: [],
     };
+  }
+
+  getDocumentFullById(docId: string): StoredDocumentFull | null {
+    const row = this.db
+      .prepare('SELECT * FROM tracked_documents WHERE id = ?')
+      .get(docId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const pageMetrics = this.getDocumentPageMetrics(docId);
+    const totalReadSeconds = pageMetrics.reduce((acc, m) => acc + m.totalSeconds, 0);
+    return {
+      id: String(row.id),
+      userEmail: String(row.user_email),
+      title: String(row.title),
+      fileName: row.file_name ? String(row.file_name) : null,
+      mimeType: row.mime_type ? String(row.mime_type) : null,
+      fileSize: Number(row.file_size),
+      externalUrl: row.external_url ? String(row.external_url) : null,
+      contentBase64: row.content_base64 ? String(row.content_base64) : null,
+      viewCount: Number(row.view_count),
+      totalReadSeconds,
+      lastViewedAt: row.last_viewed_at ? String(row.last_viewed_at) : null,
+      createdAt: String(row.created_at),
+      pageMetrics,
+    };
+  }
+
+  getDocumentPageMetrics(docId: string): DocumentPageMetric[] {
+    const rows = this.db
+      .prepare(
+        `SELECT page_number, total_seconds, view_count
+         FROM document_page_metrics
+         WHERE document_id = ?
+         ORDER BY page_number ASC`,
+      )
+      .all(docId) as Record<string, unknown>[];
+
+    return rows.map((r) => ({
+      pageNumber: Number(r.page_number),
+      totalSeconds: Number(r.total_seconds),
+      viewCount: Number(r.view_count),
+    }));
+  }
+
+  recordDocumentPageHeartbeat(params: {
+    docId: string;
+    pageNumber: number;
+    secondsDelta: number;
+    isNewPageView?: boolean;
+  }): TrackedDocument | null {
+    const existing = this.db
+      .prepare('SELECT id, user_email FROM tracked_documents WHERE id = ?')
+      .get(params.docId) as { id: string; user_email: string } | undefined;
+    if (!existing) return null;
+
+    const page = Math.max(1, Math.min(500, Math.round(params.pageNumber)));
+    const delta = Math.max(0, Math.min(300, Math.round(params.secondsDelta)));
+    const viewInc = params.isNewPageView ? 1 : 0;
+    const now = new Date().toISOString();
+
+    this.db
+      .prepare(
+        `INSERT INTO document_page_metrics (document_id, page_number, total_seconds, view_count, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(document_id, page_number) DO UPDATE SET
+           total_seconds = document_page_metrics.total_seconds + excluded.total_seconds,
+           view_count = document_page_metrics.view_count + excluded.view_count,
+           updated_at = excluded.updated_at`,
+      )
+      .run(params.docId, page, delta, viewInc, now);
+
+    this.db
+      .prepare('UPDATE tracked_documents SET last_viewed_at = ? WHERE id = ?')
+      .run(now, params.docId);
+
+    return this.listDocuments(existing.user_email).find((d) => d.id === params.docId) ?? null;
   }
 
   listDocuments(userEmail: string): TrackedDocument[] {
@@ -820,18 +1108,47 @@ export class MailPulseStore {
       )
       .all(userEmail) as Record<string, unknown>[];
 
-    return rows.map((r) => ({
-      id: String(r.id),
-      userEmail: String(r.user_email),
-      title: String(r.title),
-      fileName: r.file_name ? String(r.file_name) : null,
-      mimeType: r.mime_type ? String(r.mime_type) : null,
-      fileSize: Number(r.file_size),
-      externalUrl: r.external_url ? String(r.external_url) : null,
-      viewCount: Number(r.view_count),
-      lastViewedAt: r.last_viewed_at ? String(r.last_viewed_at) : null,
-      createdAt: String(r.created_at),
-    }));
+    const metricRows = this.db
+      .prepare(
+        `SELECT m.document_id, m.page_number, m.total_seconds, m.view_count
+         FROM document_page_metrics m
+         INNER JOIN tracked_documents d ON d.id = m.document_id
+         WHERE d.user_email = ?
+         ORDER BY m.page_number ASC`,
+      )
+      .all(userEmail) as Record<string, unknown>[];
+
+    const metricsByDoc = new Map<string, DocumentPageMetric[]>();
+    for (const mr of metricRows) {
+      const id = String(mr.document_id);
+      const list = metricsByDoc.get(id) ?? [];
+      list.push({
+        pageNumber: Number(mr.page_number),
+        totalSeconds: Number(mr.total_seconds),
+        viewCount: Number(mr.view_count),
+      });
+      metricsByDoc.set(id, list);
+    }
+
+    return rows.map((r) => {
+      const id = String(r.id);
+      const pageMetrics = metricsByDoc.get(id) ?? [];
+      const totalReadSeconds = pageMetrics.reduce((acc, m) => acc + m.totalSeconds, 0);
+      return {
+        id,
+        userEmail: String(r.user_email),
+        title: String(r.title),
+        fileName: r.file_name ? String(r.file_name) : null,
+        mimeType: r.mime_type ? String(r.mime_type) : null,
+        fileSize: Number(r.file_size),
+        externalUrl: r.external_url ? String(r.external_url) : null,
+        viewCount: Number(r.view_count),
+        totalReadSeconds,
+        lastViewedAt: r.last_viewed_at ? String(r.last_viewed_at) : null,
+        createdAt: String(r.created_at),
+        pageMetrics,
+      };
+    });
   }
 
   recordDocumentView(params: {
@@ -870,20 +1187,7 @@ export class MailPulseStore {
       createdAt: now,
     });
 
-    const document: StoredDocumentFull = {
-      id: String(row.id),
-      userEmail: String(row.user_email),
-      title: String(row.title),
-      fileName: row.file_name ? String(row.file_name) : null,
-      mimeType: row.mime_type ? String(row.mime_type) : null,
-      fileSize: Number(row.file_size),
-      externalUrl: row.external_url ? String(row.external_url) : null,
-      contentBase64: row.content_base64 ? String(row.content_base64) : null,
-      viewCount: Number(row.view_count) + 1,
-      lastViewedAt: now,
-      createdAt: String(row.created_at),
-    };
-
+    const document = this.getDocumentFullById(params.docId)!;
     return { document, event };
   }
 
@@ -891,6 +1195,386 @@ export class MailPulseStore {
     const res = this.db
       .prepare('DELETE FROM tracked_documents WHERE id = ? AND user_email = ?')
       .run(docId, userEmail);
+    return Number(res.changes) > 0;
+  }
+
+  // ---- POLLS ----
+  createPoll(input: {
+    id: string;
+    userEmail: string;
+    question: string;
+    options: string[];
+  }): Poll {
+    const now = new Date().toISOString();
+    const cleanOptions = input.options.map((o) => o.trim().slice(0, 120)).filter(Boolean).slice(0, 6);
+    this.db
+      .prepare(
+        `INSERT INTO polls (id, user_email, question, options_json, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(input.id, input.userEmail, input.question.trim().slice(0, 240), JSON.stringify(cleanOptions), now);
+
+    return this.getPollById(input.id)!;
+  }
+
+  getPollById(pollId: string): Poll | null {
+    const row = this.db
+      .prepare('SELECT * FROM polls WHERE id = ?')
+      .get(pollId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+
+    const voteRows = this.db
+      .prepare('SELECT option_index, COUNT(*) AS cnt FROM poll_votes WHERE poll_id = ? GROUP BY option_index')
+      .all(pollId) as Array<{ option_index: number; cnt: number }>;
+
+    const counts = new Map<number, number>();
+    let totalVotes = 0;
+    for (const vr of voteRows) {
+      counts.set(Number(vr.option_index), Number(vr.cnt));
+      totalVotes += Number(vr.cnt);
+    }
+
+    let rawLabels: string[] = [];
+    try {
+      const parsed = JSON.parse(String(row.options_json ?? '[]'));
+      if (Array.isArray(parsed)) rawLabels = parsed.map((x) => String(x));
+    } catch {
+      rawLabels = [];
+    }
+
+    const options: PollOptionStat[] = rawLabels.map((label, index) => {
+      const votes = counts.get(index) ?? 0;
+      return {
+        index,
+        label,
+        votes,
+        percent: totalVotes > 0 ? Math.round((votes / totalVotes) * 100) : 0,
+      };
+    });
+
+    return {
+      id: String(row.id),
+      userEmail: String(row.user_email),
+      question: String(row.question),
+      options,
+      totalVotes,
+      createdAt: String(row.created_at),
+    };
+  }
+
+  listPolls(userEmail: string): Poll[] {
+    const rows = this.db
+      .prepare('SELECT id FROM polls WHERE user_email = ? ORDER BY created_at DESC')
+      .all(userEmail) as Array<{ id: string }>;
+    return rows.map((r) => this.getPollById(r.id)!).filter(Boolean);
+  }
+
+  recordPollVote(params: {
+    pollId: string;
+    voteId: string;
+    eventId: string;
+    optionIndex: number;
+    voterLabel: string;
+    deviceLabel: string;
+    clientLabel: string;
+    ipMasked: string;
+    userAgent: string;
+  }): { poll: Poll; chosenLabel: string; event: TrackingEvent } | null {
+    const existing = this.getPollById(params.pollId);
+    if (!existing) return null;
+    const chosen = existing.options[params.optionIndex];
+    if (!chosen) return null;
+
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO poll_votes (id, poll_id, option_index, voter_label, ip_masked, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        params.voteId,
+        params.pollId,
+        params.optionIndex,
+        params.voterLabel.slice(0, 120),
+        params.ipMasked,
+        now,
+      );
+
+    const event = this.insertEvent({
+      id: params.eventId,
+      userEmail: existing.userEmail,
+      emailId: null,
+      linkId: null,
+      documentId: null,
+      eventType: 'poll_vote',
+      recipientEmail: params.voterLabel || 'Répondant sondage',
+      subject: `${existing.question} → ${chosen.label}`,
+      deviceLabel: params.deviceLabel,
+      clientLabel: params.clientLabel,
+      ipMasked: params.ipMasked,
+      userAgent: params.userAgent,
+      targetUrl: null,
+      createdAt: now,
+    });
+
+    return {
+      poll: this.getPollById(params.pollId)!,
+      chosenLabel: chosen.label,
+      event,
+    };
+  }
+
+  deletePoll(userEmail: string, pollId: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM polls WHERE id = ? AND user_email = ?')
+      .run(pollId, userEmail);
+    return Number(res.changes) > 0;
+  }
+
+  // ---- VIDEO MESSAGES ----
+  createVideoMessage(input: {
+    id: string;
+    userEmail: string;
+    title: string;
+    description: string;
+    filePath: string;
+    mimeType: string;
+    fileSize: number;
+    durationSec: number;
+    ctaLabel: string;
+    ctaUrl: string;
+  }): VideoMessage {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO video_messages (
+          id, user_email, title, description, file_path, mime_type, file_size,
+          duration_sec, cta_label, cta_url, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.userEmail,
+        input.title,
+        input.description,
+        input.filePath,
+        input.mimeType,
+        input.fileSize,
+        input.durationSec,
+        input.ctaLabel,
+        input.ctaUrl,
+        now,
+      );
+
+    return this.mapVideoRow(
+      this.db.prepare('SELECT * FROM video_messages WHERE id = ?').get(input.id) as Record<
+        string,
+        unknown
+      >,
+    );
+  }
+
+  getVideoFullById(videoId: string): StoredVideoFull | null {
+    const row = this.db
+      .prepare('SELECT * FROM video_messages WHERE id = ?')
+      .get(videoId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      ...this.mapVideoRow(row),
+      filePath: String(row.file_path),
+    };
+  }
+
+  listVideoMessages(userEmail: string): VideoMessage[] {
+    const rows = this.db
+      .prepare('SELECT * FROM video_messages WHERE user_email = ? ORDER BY created_at DESC')
+      .all(userEmail) as Record<string, unknown>[];
+    return rows.map((r) => this.mapVideoRow(r));
+  }
+
+  recordVideoProgress(params: {
+    videoId: string;
+    eventId?: string;
+    isInitialPlay?: boolean;
+    watchSecondsDelta?: number;
+    percentWatched?: number;
+    ctaClicked?: boolean;
+    deviceLabel: string;
+    clientLabel: string;
+    ipMasked: string;
+    userAgent: string;
+  }): { video: VideoMessage; event: TrackingEvent | null } | null {
+    const existing = this.getVideoFullById(params.videoId);
+    if (!existing) return null;
+
+    const now = new Date().toISOString();
+    const viewInc = params.isInitialPlay ? 1 : 0;
+    const secInc = Math.max(0, Math.min(300, Math.round(params.watchSecondsDelta ?? 0)));
+    const pct = Math.max(0, Math.min(100, Math.round(params.percentWatched ?? 0)));
+    const ctaInc = params.ctaClicked ? 1 : 0;
+
+    this.db
+      .prepare(
+        `UPDATE video_messages
+         SET view_count = view_count + ?,
+             total_watch_sec = total_watch_sec + ?,
+             max_percent_watched = MAX(max_percent_watched, ?),
+             cta_clicks = cta_clicks + ?,
+             last_viewed_at = ?
+         WHERE id = ?`,
+      )
+      .run(viewInc, secInc, pct, ctaInc, now, params.videoId);
+
+    let event: TrackingEvent | null = null;
+    if ((params.isInitialPlay || params.ctaClicked) && params.eventId) {
+      event = this.insertEvent({
+        id: params.eventId,
+        userEmail: existing.userEmail,
+        emailId: null,
+        linkId: null,
+        documentId: null,
+        eventType: 'video_view',
+        recipientEmail: params.ctaClicked ? 'Clic CTA vidéo' : 'Spectateur vidéo',
+        subject: existing.title,
+        deviceLabel: params.deviceLabel,
+        clientLabel: params.clientLabel,
+        ipMasked: params.ipMasked,
+        userAgent: params.userAgent,
+        targetUrl: params.ctaClicked ? existing.ctaUrl : null,
+        createdAt: now,
+      });
+    }
+
+    const updated = this.mapVideoRow(
+      this.db.prepare('SELECT * FROM video_messages WHERE id = ?').get(params.videoId) as Record<
+        string,
+        unknown
+      >,
+    );
+    return { video: updated, event };
+  }
+
+  deleteVideoMessage(userEmail: string, videoId: string): { deleted: boolean; filePath: string | null } {
+    const row = this.db
+      .prepare('SELECT file_path FROM video_messages WHERE id = ? AND user_email = ?')
+      .get(videoId, userEmail) as { file_path: string } | undefined;
+    if (!row) return { deleted: false, filePath: null };
+
+    const res = this.db
+      .prepare('DELETE FROM video_messages WHERE id = ? AND user_email = ?')
+      .run(videoId, userEmail);
+    return { deleted: Number(res.changes) > 0, filePath: row.file_path };
+  }
+
+  // ---- ESIGNATURE REQUESTS ----
+  createSignatureRequest(input: {
+    id: string;
+    userEmail: string;
+    title: string;
+    documentId: string | null;
+    documentText: string;
+    signerName: string;
+    signerEmail: string;
+    documentHash: string;
+  }): SignatureRequest {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO signature_requests (
+          id, user_email, title, document_id, document_text, signer_name, signer_email,
+          status, document_hash, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.userEmail,
+        input.title,
+        input.documentId,
+        input.documentText,
+        input.signerName,
+        input.signerEmail.toLowerCase(),
+        input.documentHash,
+        now,
+      );
+
+    return this.getSignatureRequestById(input.id)!;
+  }
+
+  getSignatureRequestById(reqId: string): SignatureRequest | null {
+    const row = this.db
+      .prepare('SELECT * FROM signature_requests WHERE id = ?')
+      .get(reqId) as Record<string, unknown> | undefined;
+    return row ? this.mapSignatureRow(row) : null;
+  }
+
+  listSignatureRequests(userEmail: string): SignatureRequest[] {
+    const rows = this.db
+      .prepare('SELECT * FROM signature_requests WHERE user_email = ? ORDER BY created_at DESC')
+      .all(userEmail) as Record<string, unknown>[];
+    return rows.map((r) => this.mapSignatureRow(r));
+  }
+
+  completeSignatureRequest(params: {
+    reqId: string;
+    eventId: string;
+    signedName: string;
+    signatureDataUrl: string;
+    signerIpMasked: string;
+    signerUserAgent: string;
+    deviceLabel: string;
+    clientLabel: string;
+  }): { signature: SignatureRequest; event: TrackingEvent } | null {
+    const existing = this.getSignatureRequestById(params.reqId);
+    if (!existing || existing.status === 'signed') return null;
+
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE signature_requests
+         SET status = 'signed',
+             signed_name = ?,
+             signature_data_url = ?,
+             signed_at = ?,
+             signer_ip_masked = ?,
+             signer_user_agent = ?
+         WHERE id = ? AND status = 'pending'`,
+      )
+      .run(
+        params.signedName.trim().slice(0, 140),
+        params.signatureDataUrl,
+        now,
+        params.signerIpMasked,
+        params.signerUserAgent.slice(0, 250),
+        params.reqId,
+      );
+
+    const event = this.insertEvent({
+      id: params.eventId,
+      userEmail: existing.userEmail,
+      emailId: null,
+      linkId: null,
+      documentId: existing.documentId,
+      eventType: 'signature_signed',
+      recipientEmail: existing.signerEmail,
+      subject: `Document signé : ${existing.title}`,
+      deviceLabel: params.deviceLabel,
+      clientLabel: params.clientLabel,
+      ipMasked: params.signerIpMasked,
+      userAgent: params.signerUserAgent,
+      targetUrl: null,
+      createdAt: now,
+    });
+
+    return {
+      signature: this.getSignatureRequestById(params.reqId)!,
+      event,
+    };
+  }
+
+  deleteSignatureRequest(userEmail: string, reqId: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM signature_requests WHERE id = ? AND user_email = ?')
+      .run(reqId, userEmail);
     return Number(res.changes) > 0;
   }
 
@@ -1033,6 +1717,7 @@ export class MailPulseStore {
       gmailMessageId: String(r.gmail_message_id ?? ''),
       gmailThreadId: String(r.gmail_thread_id ?? ''),
       campaignId: r.campaign_id ? String(r.campaign_id) : null,
+      groupId: r.group_id ? String(r.group_id) : null,
       trackOpens: Boolean(r.track_opens),
       trackLinks: Boolean(r.track_links),
       monitorReply: Boolean(r.monitor_reply),
@@ -1044,6 +1729,36 @@ export class MailPulseStore {
       reminderDismissed: Boolean(r.reminder_dismissed),
       sentAt: String(r.sent_at),
       links,
+    };
+  }
+
+  private mapScheduledRow(r: Record<string, unknown>): ScheduledEmail {
+    let recipients: string[] = [];
+    try {
+      const parsed = JSON.parse(String(r.recipients_json ?? '[]'));
+      if (Array.isArray(parsed)) recipients = parsed.map((x) => String(x));
+    } catch {
+      recipients = [];
+    }
+    return {
+      id: String(r.id),
+      userEmail: String(r.user_email),
+      senderEmail: String(r.sender_email || r.user_email),
+      recipients,
+      recipientName: String(r.recipient_name ?? ''),
+      subject: String(r.subject),
+      body: String(r.body),
+      trackOpens: Boolean(r.track_opens),
+      trackLinks: Boolean(r.track_links),
+      monitorReply: Boolean(r.monitor_reply),
+      includeSignature: Boolean(r.include_signature),
+      signatureText: String(r.signature_text ?? ''),
+      templateId: r.template_id ? String(r.template_id) : null,
+      scheduledFor: String(r.scheduled_for),
+      status: String(r.status) as ScheduledEmailStatus,
+      errorMessage: r.error_message ? String(r.error_message) : null,
+      sentAt: r.sent_at ? String(r.sent_at) : null,
+      createdAt: String(r.created_at),
     };
   }
 
@@ -1076,6 +1791,46 @@ export class MailPulseStore {
       usageCount: Number(r.usage_count ?? 0),
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
+    };
+  }
+
+  private mapVideoRow(r: Record<string, unknown>): VideoMessage {
+    return {
+      id: String(r.id),
+      userEmail: String(r.user_email),
+      title: String(r.title),
+      description: String(r.description ?? ''),
+      mimeType: String(r.mime_type || 'video/webm'),
+      fileSize: Number(r.file_size ?? 0),
+      durationSec: Number(r.duration_sec ?? 0),
+      ctaLabel: String(r.cta_label ?? ''),
+      ctaUrl: String(r.cta_url ?? ''),
+      viewCount: Number(r.view_count ?? 0),
+      totalWatchSec: Number(r.total_watch_sec ?? 0),
+      maxPercentWatched: Number(r.max_percent_watched ?? 0),
+      ctaClicks: Number(r.cta_clicks ?? 0),
+      lastViewedAt: r.last_viewed_at ? String(r.last_viewed_at) : null,
+      createdAt: String(r.created_at),
+    };
+  }
+
+  private mapSignatureRow(r: Record<string, unknown>): SignatureRequest {
+    return {
+      id: String(r.id),
+      userEmail: String(r.user_email),
+      title: String(r.title),
+      documentId: r.document_id ? String(r.document_id) : null,
+      documentText: String(r.document_text ?? ''),
+      signerName: String(r.signer_name),
+      signerEmail: String(r.signer_email),
+      status: String(r.status) as SignatureStatus,
+      signedName: r.signed_name ? String(r.signed_name) : null,
+      signatureDataUrl: r.signature_data_url ? String(r.signature_data_url) : null,
+      signedAt: r.signed_at ? String(r.signed_at) : null,
+      signerIpMasked: r.signer_ip_masked ? String(r.signer_ip_masked) : null,
+      signerUserAgent: r.signer_user_agent ? String(r.signer_user_agent) : null,
+      documentHash: String(r.document_hash),
+      createdAt: String(r.created_at),
     };
   }
 }
