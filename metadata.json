@@ -1,0 +1,6 @@
+{
+  "name": "MailPulse — Suivi d'e-mails Gmail",
+  "description": "Application active de suivi d'e-mails Gmail en temps réel : ouvertures par pixel, suivi des clics, rappels de relance, campagnes Mail Merge, modèles, suivi de documents et CRM contacts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
